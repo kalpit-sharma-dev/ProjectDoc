@@ -38,7 +38,9 @@ Each generated file keeps the verified inventory facts and then adds a model ana
 ## Requirements
 
 - Go 1.22 or later
+- Git, when cloning a GitHub repository
 - Network access to the Neev chat and embedding endpoints when not using the mock
+- Network access to github.com when cloning a repository
 
 ## Configure Neev
 
@@ -56,6 +58,7 @@ Copy `.env.example` and export the variables in your shell. Names only are liste
 | `NEEV_MAX_PROMPT_TOKENS` | Starting prompt budget before any shrink |
 | `NEEV_MAX_COMPLETION_TOKENS` | Starting completion budget |
 | `NEEV_MIN_PROMPT_TOKENS` | Smallest prompt budget allowed during retries |
+| `GITHUB_TOKEN` | Optional token for cloning a private GitHub repository |
 
 The client speaks the OpenAI-compatible shapes `POST /v1/chat/completions` and `POST /v1/embeddings`. If the bank gateway uses a different path prefix, set the base URL to the prefix that already includes `/v1`, or to the host root and ProjectDoc will append `/v1`.
 
@@ -69,12 +72,15 @@ go run ./cmd/projectdoc serve --addr 127.0.0.1:43147
 
 Open `http://127.0.0.1:43147`.
 
-1. Choose **Analyse the bundled polyglot ledger sample**, or choose **Upload a project zip** and pick an archive of the repository.
+1. Choose one source:
+   - **Analyse the bundled polyglot ledger sample**
+   - **Upload a project zip** and pick an archive of the repository
+   - **Clone a GitHub repository and analyse it**, then enter a URL such as `https://github.com/owner/repository` or `owner/repository`
 2. Click **Generate documentation**.
-3. Watch the run log until the status is completed.
+3. Watch the run log until the status is completed. A GitHub job first clones the default branch, then starts discovery.
 4. Open each Markdown file and Mermaid diagram in the document pane, or click **Download Markdown package**.
 
-The web app accepts the sample project or a zip upload. It does not take a filesystem path from the browser. To document a directory that already exists on the machine, use the command-line analyser below.
+The web app accepts the sample project, a zip upload, or a `github.com` repository. Public repositories clone without extra setup. For a private repository, set `GITHUB_TOKEN` in the server environment. To document a directory that already exists on the machine, use the command-line analyser below.
 
 Web jobs run one at a time. After a job finishes, wait a few seconds before starting the next one. The server also caps how many analyses can start in an hour, how large an upload can be, and how far a zip may expand.
 
@@ -84,7 +90,13 @@ Web jobs run one at a time. After a job finishes, wait a few seconds before star
 go run ./cmd/projectdoc analyze --path ./examples/polyglot-ledger --out ./out/sample-docs
 ```
 
-`--path` is the repository to reverse-engineer. `--out` is the directory that receives the Markdown package. The command returns only after the documentation package is complete.
+`--path` is a local repository to reverse-engineer. To clone from GitHub first:
+
+```bash
+go run ./cmd/projectdoc analyze --github https://github.com/owner/repository --out ./out/github-docs
+```
+
+`--out` is the directory that receives the Markdown package. The command returns only after the documentation package is complete.
 
 You can also start the mock Neev gateway on its own:
 

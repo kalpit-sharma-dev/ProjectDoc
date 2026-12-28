@@ -491,8 +491,8 @@ func mermaidID(s string) string {
 		}
 		return '_'
 	}, s)
-	if s == "" {
-		return "node"
+	if s == "" || s == "_" {
+		return "root"
 	}
 	if s[0] >= '0' && s[0] <= '9' {
 		return "n" + s

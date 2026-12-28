@@ -19,6 +19,7 @@ import (
 
 type Options struct {
 	ProjectPath  string
+	DisplayRoot  string
 	OutputDir    string
 	MaxFiles     int
 	MaxFileBytes int64
@@ -49,7 +50,13 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 		return Result{}, err
 	}
 	inv := analyze.Build(walked.Root, walked)
+	if opt.DisplayRoot != "" {
+		inv.Root = opt.DisplayRoot
+	}
 	projectName := filepath.Base(walked.Root)
+	if opt.DisplayRoot != "" {
+		projectName = opt.DisplayRoot
+	}
 	logf(fmt.Sprintf("Discovered %d files, %d languages", inv.FileCount, len(inv.Languages)))
 
 	logf("Chunking source and building the embedding index")
@@ -246,22 +253,40 @@ func incomplete(outDir string) []string {
 
 func fileReady(path string) bool {
 	st, err := os.Stat(path)
-	if err != nil || st.Size() < 40 {
+	if err != nil || st.Size() == 0 {
 		return false
 	}
 	return true
 }
 
 func ensureDiagrams(outDir string, inv analyze.Inventory) error {
+	tmp, err := os.MkdirTemp("", "projectdoc-diagrams-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	wrote := false
 	for _, d := range docs.Diagrams() {
-		p := filepath.Join(outDir, d)
-		if fileReady(p) {
+		if fileReady(filepath.Join(outDir, d)) {
 			continue
 		}
-		if err := docs.WriteBaseline(outDir, "project", inv); err != nil {
+		if !wrote {
+			if err := docs.WriteBaseline(tmp, "project", inv); err != nil {
+				return err
+			}
+			wrote = true
+		}
+		raw, err := os.ReadFile(filepath.Join(tmp, d))
+		if err != nil {
 			return err
 		}
-		return nil
+		dest := filepath.Join(outDir, d)
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dest, raw, 0o644); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -28,6 +28,7 @@ type Config struct {
 	MaxFiles          int
 	MaxFileBytes      int64
 	OutputRoot        string
+	GitHubToken       string
 }
 
 func Load() Config {
@@ -49,6 +50,7 @@ func Load() Config {
 		MaxFiles:          envInt("PROJECTDOC_MAX_FILES", 8000),
 		MaxFileBytes:      int64(envInt("PROJECTDOC_MAX_FILE_KB", 512)) * 1024,
 		OutputRoot:        envOr("PROJECTDOC_OUTPUT_ROOT", "out"),
+		GitHubToken:       os.Getenv("GITHUB_TOKEN"),
 	}
 	if cfg.EmbeddingAPIKey == "" {
 		cfg.EmbeddingAPIKey = cfg.ChatAPIKey

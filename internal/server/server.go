@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"projectdoc/internal/clone"
 	"projectdoc/internal/config"
 	"projectdoc/internal/neev"
 	"projectdoc/internal/pipeline"
@@ -89,7 +90,7 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 
 	source := strings.TrimSpace(r.FormValue("source"))
 	if strings.TrimSpace(r.FormValue("path")) != "" {
-		http.Error(w, "the web app accepts the sample project or a zip upload", http.StatusBadRequest)
+		http.Error(w, "the web app accepts the sample project, a zip upload, or a GitHub repository URL", http.StatusBadRequest)
 		return
 	}
 
@@ -100,14 +101,26 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	projectPath := ""
+	githubRepo := ""
+	displayRoot := ""
 	switch source {
 	case "sample":
 		projectPath = s.sample
+	case "github":
+		parsed, err := clone.ParseGitHub(r.FormValue("repo"))
+		if err != nil {
+			os.RemoveAll(work)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		githubRepo = parsed.Display
+		displayRoot = "github.com/" + parsed.Display
+		projectPath = filepath.Join(work, "project")
 	case "upload", "":
 		file, hdr, err := r.FormFile("archive")
 		if err != nil {
 			os.RemoveAll(work)
-			http.Error(w, "upload a zip archive or choose the sample project", http.StatusBadRequest)
+			http.Error(w, "upload a zip archive, choose the sample project, or enter a GitHub repository", http.StatusBadRequest)
 			return
 		}
 		defer file.Close()
@@ -139,7 +152,7 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 		projectPath = extractDir
 	default:
 		os.RemoveAll(work)
-		http.Error(w, "upload a zip archive or choose the sample project", http.StatusBadRequest)
+		http.Error(w, "upload a zip archive, choose the sample project, or enter a GitHub repository", http.StatusBadRequest)
 		return
 	}
 
@@ -161,7 +174,7 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 	s.pruneLocked()
 	s.mu.Unlock()
 
-	go s.runJob(job, projectPath, work)
+	go s.runJob(job, projectPath, work, githubRepo, displayRoot)
 	writeJSON(w, http.StatusAccepted, job)
 }
 
@@ -198,7 +211,7 @@ func (s *Server) pruneLocked() {
 	}
 }
 
-func (s *Server) runJob(job *Job, projectPath, work string) {
+func (s *Server) runJob(job *Job, projectPath, work, githubRepo, displayRoot string) {
 	defer func() {
 		os.RemoveAll(work)
 		s.mu.Lock()
@@ -213,8 +226,25 @@ func (s *Server) runJob(job *Job, projectPath, work string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), jobTimeout)
 	defer cancel()
+	if githubRepo != "" {
+		logf("Cloning github.com/" + githubRepo)
+		if _, err := clone.GitHub(ctx, githubRepo, projectPath, clone.Options{
+			Token:    s.cfg.GitHubToken,
+			MaxFiles: s.cfg.MaxFiles,
+			MaxBytes: maxExtractBytes,
+		}); err != nil {
+			s.mu.Lock()
+			job.Status = "failed"
+			job.Error = err.Error()
+			job.Logs = append(job.Logs, "Failed: "+err.Error())
+			s.mu.Unlock()
+			return
+		}
+		logf("Clone complete")
+	}
 	_, err := pipeline.Run(ctx, s.client, pipeline.Options{
 		ProjectPath:  projectPath,
+		DisplayRoot:  displayRoot,
 		OutputDir:    job.OutputDir,
 		MaxFiles:     s.cfg.MaxFiles,
 		MaxFileBytes: s.cfg.MaxFileBytes,

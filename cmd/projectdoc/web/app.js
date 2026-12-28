@@ -32,6 +32,14 @@ form.addEventListener("submit", async (event) => {
     }
     payload.set("archive", file);
   }
+  if (source === "github") {
+    const repo = document.getElementById("repo").value.trim();
+    if (!repo) {
+      statusEl.textContent = "Enter a GitHub repository URL first.";
+      return;
+    }
+    payload.set("repo", repo);
+  }
   statusEl.textContent = "Starting analysis…";
   listEl.innerHTML = "";
   const res = await fetch("/api/jobs", { method: "POST", body: payload });

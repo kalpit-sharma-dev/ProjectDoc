@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"projectdoc/internal/clone"
 	"projectdoc/internal/config"
 	"projectdoc/internal/mockneev"
 	"projectdoc/internal/neev"
@@ -77,6 +78,7 @@ func serve(args []string) {
 func analyze(args []string) {
 	fsFlags := flag.NewFlagSet("analyze", flag.ExitOnError)
 	path := fsFlags.String("path", ".", "project directory")
+	github := fsFlags.String("github", "", "GitHub repository URL or owner/name")
 	out := fsFlags.String("out", "out/docs", "documentation output directory")
 	_ = fsFlags.Parse(args)
 	cfg := config.Load()
@@ -84,8 +86,30 @@ func analyze(args []string) {
 	defer stop()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	projectPath := *path
+	displayRoot := ""
+	if *github != "" {
+		tmp, err := os.MkdirTemp("", "projectdoc-clone-*")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer os.RemoveAll(tmp)
+		dest := filepath.Join(tmp, "project")
+		repo, err := clone.GitHub(ctx, *github, dest, clone.Options{
+			Token:    cfg.GitHubToken,
+			MaxFiles: cfg.MaxFiles,
+			MaxBytes: 80 << 20,
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("cloned github.com/%s", repo.Display)
+		projectPath = dest
+		displayRoot = "github.com/" + repo.Display
+	}
 	res, err := pipeline.Run(ctx, client, pipeline.Options{
-		ProjectPath:  *path,
+		ProjectPath:  projectPath,
+		DisplayRoot:  displayRoot,
 		OutputDir:    *out,
 		MaxFiles:     cfg.MaxFiles,
 		MaxFileBytes: cfg.MaxFileBytes,
