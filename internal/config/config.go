@@ -24,7 +24,6 @@ type Config struct {
 	HTTPTimeout       time.Duration
 	Mock              bool
 	ListenAddr        string
-	AllowLocalPaths   bool
 	MaxUploadBytes    int64
 	MaxFiles          int
 	MaxFileBytes      int64
@@ -46,7 +45,6 @@ func Load() Config {
 		MinPromptTokens:   envInt("NEEV_MIN_PROMPT_TOKENS", 800),
 		HTTPTimeout:       time.Duration(envInt("NEEV_HTTP_TIMEOUT_SECONDS", 120)) * time.Second,
 		ListenAddr:        envOr("PROJECTDOC_ADDR", "127.0.0.1:43147"),
-		AllowLocalPaths:   envBool("PROJECTDOC_ALLOW_LOCAL_PATHS", true),
 		MaxUploadBytes:    int64(envInt("PROJECTDOC_MAX_UPLOAD_MB", 40)) * 1024 * 1024,
 		MaxFiles:          envInt("PROJECTDOC_MAX_FILES", 8000),
 		MaxFileBytes:      int64(envInt("PROJECTDOC_MAX_FILE_KB", 512)) * 1024,

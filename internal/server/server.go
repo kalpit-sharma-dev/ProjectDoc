@@ -20,14 +20,26 @@ import (
 	"projectdoc/internal/pipeline"
 )
 
+const (
+	maxJobsKept     = 8
+	maxJobsPerHour  = 6
+	minJobInterval  = 20 * time.Second
+	maxExtractBytes = 80 << 20
+	maxExtractFile  = 8 << 20
+	jobTimeout      = 45 * time.Minute
+)
+
 type Server struct {
-	cfg     config.Config
-	client  *neev.Client
-	web     http.Handler
-	sample  string
-	mu      sync.Mutex
-	jobs    map[string]*Job
-	running bool
+	cfg       config.Config
+	client    *neev.Client
+	web       http.Handler
+	sample    string
+	mu        sync.Mutex
+	jobs      map[string]*Job
+	order     []string
+	running   bool
+	starts    []time.Time
+	lastStart time.Time
 }
 
 type Job struct {
@@ -76,7 +88,11 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	source := strings.TrimSpace(r.FormValue("source"))
-	localPath := strings.TrimSpace(r.FormValue("path"))
+	if strings.TrimSpace(r.FormValue("path")) != "" {
+		http.Error(w, "the web app accepts the sample project or a zip upload", http.StatusBadRequest)
+		return
+	}
+
 	work, err := os.MkdirTemp("", "projectdoc-src-*")
 	if err != nil {
 		http.Error(w, "cannot allocate workspace", http.StatusInternalServerError)
@@ -84,33 +100,14 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	projectPath := ""
-	switch {
-	case source == "sample":
+	switch source {
+	case "sample":
 		projectPath = s.sample
-	case localPath != "":
-		if !s.cfg.AllowLocalPaths {
-			os.RemoveAll(work)
-			http.Error(w, "local path analysis is disabled", http.StatusForbidden)
-			return
-		}
-		clean, err := filepath.Abs(localPath)
-		if err != nil {
-			os.RemoveAll(work)
-			http.Error(w, "invalid path", http.StatusBadRequest)
-			return
-		}
-		st, err := os.Stat(clean)
-		if err != nil || !st.IsDir() {
-			os.RemoveAll(work)
-			http.Error(w, "path is not a readable directory", http.StatusBadRequest)
-			return
-		}
-		projectPath = clean
-	default:
+	case "upload", "":
 		file, hdr, err := r.FormFile("archive")
 		if err != nil {
 			os.RemoveAll(work)
-			http.Error(w, "upload a zip archive, choose the sample project, or provide a local path", http.StatusBadRequest)
+			http.Error(w, "upload a zip archive or choose the sample project", http.StatusBadRequest)
 			return
 		}
 		defer file.Close()
@@ -126,40 +123,79 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cannot store upload", http.StatusInternalServerError)
 			return
 		}
-		if _, err := io.Copy(out, io.LimitReader(file, s.cfg.MaxUploadBytes+1)); err != nil {
-			out.Close()
+		written, err := io.Copy(out, io.LimitReader(file, s.cfg.MaxUploadBytes+1))
+		out.Close()
+		if err != nil || written > s.cfg.MaxUploadBytes {
 			os.RemoveAll(work)
-			http.Error(w, "cannot read upload", http.StatusBadRequest)
+			http.Error(w, "archive exceeds upload limit", http.StatusBadRequest)
 			return
 		}
-		out.Close()
 		extractDir := filepath.Join(work, "project")
-		if err := unzip(zipPath, extractDir, s.cfg.MaxFiles); err != nil {
+		if err := unzip(zipPath, extractDir, s.cfg.MaxFiles, maxExtractBytes); err != nil {
 			os.RemoveAll(work)
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		projectPath = extractDir
+	default:
+		os.RemoveAll(work)
+		http.Error(w, "upload a zip archive or choose the sample project", http.StatusBadRequest)
+		return
 	}
 
 	s.mu.Lock()
-	if s.running {
+	if err := s.admitLocked(); err != nil {
 		s.mu.Unlock()
-		if projectPath != s.sample && localPath == "" {
-			os.RemoveAll(work)
-		}
-		http.Error(w, "an analysis job is already running", http.StatusTooManyRequests)
+		os.RemoveAll(work)
+		http.Error(w, err.Error(), http.StatusTooManyRequests)
 		return
 	}
 	id := newID()
 	outDir := filepath.Join(s.cfg.OutputRoot, id)
 	job := &Job{ID: id, Status: "running", Phase: "queued", OutputDir: outDir, CreatedAt: time.Now(), Logs: []string{"Job accepted"}}
 	s.jobs[id] = job
+	s.order = append(s.order, id)
 	s.running = true
+	s.lastStart = time.Now()
+	s.starts = append(s.starts, s.lastStart)
+	s.pruneLocked()
 	s.mu.Unlock()
 
 	go s.runJob(job, projectPath, work)
 	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) admitLocked() error {
+	now := time.Now()
+	if s.running {
+		return fmt.Errorf("an analysis job is already running")
+	}
+	if !s.lastStart.IsZero() && now.Sub(s.lastStart) < minJobInterval {
+		return fmt.Errorf("wait a few seconds before starting another analysis")
+	}
+	cutoff := now.Add(-time.Hour)
+	kept := s.starts[:0]
+	for _, t := range s.starts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	s.starts = kept
+	if len(s.starts) >= maxJobsPerHour {
+		return fmt.Errorf("analysis limit reached for this hour")
+	}
+	return nil
+}
+
+func (s *Server) pruneLocked() {
+	for len(s.order) > maxJobsKept {
+		old := s.order[0]
+		s.order = s.order[1:]
+		if job := s.jobs[old]; job != nil {
+			os.RemoveAll(job.OutputDir)
+		}
+		delete(s.jobs, old)
+	}
 }
 
 func (s *Server) runJob(job *Job, projectPath, work string) {
@@ -175,7 +211,7 @@ func (s *Server) runJob(job *Job, projectPath, work string) {
 		job.Phase = msg
 		s.mu.Unlock()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), jobTimeout)
 	defer cancel()
 	_, err := pipeline.Run(ctx, s.client, pipeline.Options{
 		ProjectPath:  projectPath,
@@ -235,7 +271,18 @@ func (s *Server) jobHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid document path", http.StatusBadRequest)
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(snapshot.OutputDir, filepath.FromSlash(rel)))
+		target := filepath.Join(snapshot.OutputDir, filepath.FromSlash(rel))
+		cleanRoot, err := filepath.Abs(snapshot.OutputDir)
+		if err != nil {
+			http.Error(w, "invalid document path", http.StatusBadRequest)
+			return
+		}
+		cleanTarget, err := filepath.Abs(target)
+		if err != nil || !strings.HasPrefix(cleanTarget, cleanRoot+string(os.PathSeparator)) {
+			http.Error(w, "invalid document path", http.StatusBadRequest)
+			return
+		}
+		http.ServeFile(w, r, cleanTarget)
 		return
 	}
 	http.NotFound(w, r)
@@ -249,7 +296,7 @@ func sameOriginWrite(r *http.Request) bool {
 	return site == "same-origin" || site == "none"
 }
 
-func unzip(src, dest string, maxFiles int) error {
+func unzip(src, dest string, maxFiles int, maxTotal int64) error {
 	r, err := zip.OpenReader(src)
 	if err != nil {
 		return fmt.Errorf("invalid zip archive")
@@ -259,9 +306,10 @@ func unzip(src, dest string, maxFiles int) error {
 		return err
 	}
 	count := 0
+	var total int64
 	for _, f := range r.File {
 		name := filepath.Clean(f.Name)
-		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
+		if name == "." || strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
 			return fmt.Errorf("zip entry escapes destination")
 		}
 		target := filepath.Join(dest, name)
@@ -279,6 +327,9 @@ func unzip(src, dest string, maxFiles int) error {
 		if count > maxFiles {
 			return fmt.Errorf("archive contains too many files")
 		}
+		if f.UncompressedSize64 > uint64(maxExtractFile) {
+			return fmt.Errorf("archive entry exceeds size limit")
+		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
@@ -291,11 +342,18 @@ func unzip(src, dest string, maxFiles int) error {
 			rc.Close()
 			return err
 		}
-		_, copyErr := io.Copy(out, io.LimitReader(rc, 8<<20))
+		n, copyErr := io.Copy(out, io.LimitReader(rc, maxExtractFile+1))
 		out.Close()
 		rc.Close()
 		if copyErr != nil {
 			return copyErr
+		}
+		if n > maxExtractFile {
+			return fmt.Errorf("archive entry exceeds size limit")
+		}
+		total += n
+		if total > maxTotal {
+			return fmt.Errorf("archive expands beyond the extraction limit")
 		}
 	}
 	return nil
@@ -342,7 +400,7 @@ func listDocs(dir string) []string {
 }
 
 func safeDoc(rel string) bool {
-	if rel == "" || strings.Contains(rel, "..") || strings.HasPrefix(rel, "/") {
+	if rel == "" || strings.Contains(rel, "..") || strings.Contains(rel, "\\") || strings.HasPrefix(rel, "/") {
 		return false
 	}
 	return strings.HasSuffix(rel, ".md") || strings.HasSuffix(rel, ".mmd")

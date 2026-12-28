@@ -54,7 +54,7 @@ When `NEEV_CHAT_BASE_URL` is unset, ProjectDoc starts an in-process mock of both
 go run ./cmd/projectdoc serve --addr 127.0.0.1:43147
 ```
 
-Open `http://127.0.0.1:43147`. You can analyse the bundled sample, upload a zip, or point at a local directory.
+Open `http://127.0.0.1:43147`. You can analyse the bundled sample or upload a project zip. Use the command-line analyser for a local directory.
 
 ## Run from the command line
 

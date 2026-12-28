@@ -29,11 +29,6 @@
           <span>Upload a project zip</span>
         </label>
         <input id="archive" name="archive" type="file" accept=".zip,application/zip" />
-        <label class="choice">
-          <input type="radio" name="source" value="path" />
-          <span>Analyse a local directory on this machine</span>
-        </label>
-        <input id="path" name="path" type="text" placeholder="/absolute/path/to/project" />
         <button type="submit" id="start">Generate documentation</button>
       </form>
       <p class="hint">If Neev returns HTTP 400 or a token-limit error, ProjectDoc shrinks the prompt and retries. The run continues until every required Markdown file and diagram exists.</p>

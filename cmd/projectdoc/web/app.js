@@ -32,9 +32,6 @@ form.addEventListener("submit", async (event) => {
     }
     payload.set("archive", file);
   }
-  if (source === "path") {
-    payload.set("path", document.getElementById("path").value.trim());
-  }
   statusEl.textContent = "Starting analysis…";
   listEl.innerHTML = "";
   const res = await fetch("/api/jobs", { method: "POST", body: payload });
