@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ProjectDoc — reverse-engineer a codebase</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="top">
+    <div>
+      <p class="eyebrow">Neev-backed documentation engine</p>
+      <h1>ProjectDoc</h1>
+      <p class="lede">Point it at a Java, Python, Go, React, or mixed repository. It inventories the tree, retrieves source with the embedding model, and keeps calling Neev until the Markdown package is complete.</p>
+    </div>
+    <div id="mode" class="mode">Checking model mode…</div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <h2>Start an analysis</h2>
+      <form id="job-form">
+        <label class="choice">
+          <input type="radio" name="source" value="sample" checked />
+          <span>Analyse the bundled polyglot ledger sample</span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="source" value="upload" />
+          <span>Upload a project zip</span>
+        </label>
+        <input id="archive" name="archive" type="file" accept=".zip,application/zip" />
+        <label class="choice">
+          <input type="radio" name="source" value="path" />
+          <span>Analyse a local directory on this machine</span>
+        </label>
+        <input id="path" name="path" type="text" placeholder="/absolute/path/to/project" />
+        <button type="submit" id="start">Generate documentation</button>
+      </form>
+      <p class="hint">If Neev returns HTTP 400 or a token-limit error, ProjectDoc shrinks the prompt and retries. The run continues until every required Markdown file and diagram exists.</p>
+    </section>
+
+    <section class="panel">
+      <div class="row">
+        <h2>Run log</h2>
+        <a id="download" class="download hidden" href="#">Download Markdown package</a>
+      </div>
+      <p id="status" class="status">No job yet.</p>
+      <ol id="log" class="log"></ol>
+    </section>
+
+    <section class="docs">
+      <aside>
+        <h2>Documents</h2>
+        <ul id="doc-list"></ul>
+      </aside>
+      <article>
+        <h2 id="doc-title">Open a generated file</h2>
+        <pre id="doc-body">Completed files appear here. Diagrams are stored as editable Mermaid source.</pre>
+      </article>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
