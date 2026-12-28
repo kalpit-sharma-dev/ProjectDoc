@@ -25,6 +25,16 @@ After a successful run the output directory contains:
 
 The pipeline starts with a full static inventory, then writes one document at a time. It does not ask the model to invent all twenty files in a single response.
 
+Each generated file keeps the verified inventory facts and then adds a model analysis section grounded in retrieved source excerpts. `ANALYSIS_STATUS.md` records whether the package completed.
+
+## How analysis runs
+
+1. **Discovery.** Walk the tree, detect languages, manifests, entry points, routes, environment variable names, tests, and deployment files. Skip dependency and VCS directories. Never copy secret values.
+2. **Index.** Split source into chunks and embed them with the Neev embedding API.
+3. **Baseline.** Write a documentation package from the inventory so every required file exists before the model pass.
+4. **Phased drafting.** Retrieve relevant chunks and ask the Neev chat API to write one document at a time: overview, HLD, LLD, execution flow, data flow, APIs, security, tests, and the rest of the package.
+5. **Retry until complete.** If a call fails because of a token or 400 limit, shrink the prompt and resend. If a document is still missing, retry it on the next round.
+
 ## Requirements
 
 - Go 1.22 or later
@@ -43,10 +53,13 @@ Copy `.env.example` and export the variables in your shell. Names only are liste
 | `NEEV_EMBEDDING_API_KEY` | Embedding API credential |
 | `NEEV_EMBEDDING_MODEL` | Embedding model id |
 | `NEEV_ORG_ID` / `NEEV_PROJECT_ID` | Optional gateway headers |
+| `NEEV_MAX_PROMPT_TOKENS` | Starting prompt budget before any shrink |
+| `NEEV_MAX_COMPLETION_TOKENS` | Starting completion budget |
+| `NEEV_MIN_PROMPT_TOKENS` | Smallest prompt budget allowed during retries |
 
 The client speaks the OpenAI-compatible shapes `POST /v1/chat/completions` and `POST /v1/embeddings`. If the bank gateway uses a different path prefix, set the base URL to the prefix that already includes `/v1`, or to the host root and ProjectDoc will append `/v1`.
 
-When `NEEV_CHAT_BASE_URL` is unset, ProjectDoc starts an in-process mock of both APIs so you can still generate a documentation package from the static inventory.
+When `NEEV_CHAT_BASE_URL` is unset, ProjectDoc starts an in-process mock of both APIs so you can still generate a documentation package from the static inventory. Mock drafts are labelled in the generated files. Connect the bank APIs to replace those drafts with live model analysis.
 
 ## Run the web app
 
@@ -54,7 +67,16 @@ When `NEEV_CHAT_BASE_URL` is unset, ProjectDoc starts an in-process mock of both
 go run ./cmd/projectdoc serve --addr 127.0.0.1:43147
 ```
 
-Open `http://127.0.0.1:43147`. You can analyse the bundled sample or upload a project zip. Use the command-line analyser for a local directory.
+Open `http://127.0.0.1:43147`.
+
+1. Choose **Analyse the bundled polyglot ledger sample**, or choose **Upload a project zip** and pick an archive of the repository.
+2. Click **Generate documentation**.
+3. Watch the run log until the status is completed.
+4. Open each Markdown file and Mermaid diagram in the document pane, or click **Download Markdown package**.
+
+The web app accepts the sample project or a zip upload. It does not take a filesystem path from the browser. To document a directory that already exists on the machine, use the command-line analyser below.
+
+Web jobs run one at a time. After a job finishes, wait a few seconds before starting the next one. The server also caps how many analyses can start in an hour, how large an upload can be, and how far a zip may expand.
 
 ## Run from the command line
 
@@ -62,7 +84,13 @@ Open `http://127.0.0.1:43147`. You can analyse the bundled sample or upload a pr
 go run ./cmd/projectdoc analyze --path ./examples/polyglot-ledger --out ./out/sample-docs
 ```
 
-The command returns only after the documentation package is complete.
+`--path` is the repository to reverse-engineer. `--out` is the directory that receives the Markdown package. The command returns only after the documentation package is complete.
+
+You can also start the mock Neev gateway on its own:
+
+```bash
+go run ./cmd/projectdoc mock-neev --addr 127.0.0.1:43148
+```
 
 ## Token-limit handling
 
