@@ -94,64 +94,34 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	work, err := os.MkdirTemp("", "projectdoc-src-*")
-	if err != nil {
-		http.Error(w, "cannot allocate workspace", http.StatusInternalServerError)
-		return
-	}
-
 	projectPath := ""
 	githubRepo := ""
 	displayRoot := ""
+	var upload io.ReadCloser
 	switch source {
 	case "sample":
 		projectPath = s.sample
 	case "github":
 		parsed, err := clone.ParseGitHub(r.FormValue("repo"))
 		if err != nil {
-			os.RemoveAll(work)
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		githubRepo = parsed.Display
 		displayRoot = "github.com/" + parsed.Display
-		projectPath = filepath.Join(work, "project")
 	case "upload", "":
 		file, hdr, err := r.FormFile("archive")
 		if err != nil {
-			os.RemoveAll(work)
 			http.Error(w, "upload a zip archive, choose the sample project, or enter a GitHub repository", http.StatusBadRequest)
 			return
 		}
-		defer file.Close()
 		if hdr.Size > s.cfg.MaxUploadBytes {
-			os.RemoveAll(work)
+			file.Close()
 			http.Error(w, "archive exceeds upload limit", http.StatusBadRequest)
 			return
 		}
-		zipPath := filepath.Join(work, "upload.zip")
-		out, err := os.Create(zipPath)
-		if err != nil {
-			os.RemoveAll(work)
-			http.Error(w, "cannot store upload", http.StatusInternalServerError)
-			return
-		}
-		written, err := io.Copy(out, io.LimitReader(file, s.cfg.MaxUploadBytes+1))
-		out.Close()
-		if err != nil || written > s.cfg.MaxUploadBytes {
-			os.RemoveAll(work)
-			http.Error(w, "archive exceeds upload limit", http.StatusBadRequest)
-			return
-		}
-		extractDir := filepath.Join(work, "project")
-		if err := unzip(zipPath, extractDir, s.cfg.MaxFiles, maxExtractBytes); err != nil {
-			os.RemoveAll(work)
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		projectPath = extractDir
+		upload = file
 	default:
-		os.RemoveAll(work)
 		http.Error(w, "upload a zip archive, choose the sample project, or enter a GitHub repository", http.StatusBadRequest)
 		return
 	}
@@ -159,18 +129,62 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if err := s.admitLocked(); err != nil {
 		s.mu.Unlock()
-		os.RemoveAll(work)
+		if upload != nil {
+			upload.Close()
+		}
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 		return
 	}
+	s.mu.Unlock()
+
+	work, err := os.MkdirTemp("", "projectdoc-src-*")
+	if err != nil {
+		if upload != nil {
+			upload.Close()
+		}
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+		http.Error(w, "cannot allocate workspace", http.StatusInternalServerError)
+		return
+	}
+	if githubRepo != "" {
+		projectPath = filepath.Join(work, "project")
+	}
+	if upload != nil {
+		defer upload.Close()
+		zipPath := filepath.Join(work, "upload.zip")
+		out, err := os.Create(zipPath)
+		if err != nil {
+			os.RemoveAll(work)
+			s.releaseJobSlot()
+			http.Error(w, "cannot store upload", http.StatusInternalServerError)
+			return
+		}
+		written, err := io.Copy(out, io.LimitReader(upload, s.cfg.MaxUploadBytes+1))
+		out.Close()
+		if err != nil || written > s.cfg.MaxUploadBytes {
+			os.RemoveAll(work)
+			s.releaseJobSlot()
+			http.Error(w, "archive exceeds upload limit", http.StatusBadRequest)
+			return
+		}
+		extractDir := filepath.Join(work, "project")
+		if err := unzip(zipPath, extractDir, s.cfg.MaxFiles, maxExtractBytes); err != nil {
+			os.RemoveAll(work)
+			s.releaseJobSlot()
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		projectPath = extractDir
+	}
+
+	s.mu.Lock()
 	id := newID()
 	outDir := filepath.Join(s.cfg.OutputRoot, id)
 	job := &Job{ID: id, Status: "running", Phase: "queued", OutputDir: outDir, CreatedAt: time.Now(), Logs: []string{"Job accepted"}}
 	s.jobs[id] = job
 	s.order = append(s.order, id)
-	s.running = true
-	s.lastStart = time.Now()
-	s.starts = append(s.starts, s.lastStart)
 	s.pruneLocked()
 	s.mu.Unlock()
 
@@ -197,7 +211,16 @@ func (s *Server) admitLocked() error {
 	if len(s.starts) >= maxJobsPerHour {
 		return fmt.Errorf("analysis limit reached for this hour")
 	}
+	s.running = true
+	s.lastStart = now
+	s.starts = append(s.starts, now)
 	return nil
+}
+
+func (s *Server) releaseJobSlot() {
+	s.mu.Lock()
+	s.running = false
+	s.mu.Unlock()
 }
 
 func (s *Server) pruneLocked() {
@@ -229,7 +252,6 @@ func (s *Server) runJob(job *Job, projectPath, work, githubRepo, displayRoot str
 	if githubRepo != "" {
 		logf("Cloning github.com/" + githubRepo)
 		if _, err := clone.GitHub(ctx, githubRepo, projectPath, clone.Options{
-			Token:    s.cfg.GitHubToken,
 			MaxFiles: s.cfg.MaxFiles,
 			MaxBytes: maxExtractBytes,
 		}); err != nil {
@@ -346,6 +368,9 @@ func unzip(src, dest string, maxFiles int, maxTotal int64) error {
 		rel, err := filepath.Rel(dest, target)
 		if err != nil || strings.HasPrefix(rel, "..") {
 			return fmt.Errorf("zip entry escapes destination")
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("archive contains a symbolic link")
 		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {

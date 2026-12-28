@@ -66,6 +66,10 @@ func Walk(root string, opt Options) (Result, error) {
 		if rel == "." {
 			return nil
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			out.Files = append(out.Files, File{RelPath: rel, AbsPath: path, Skipped: true, SkipWhy: "symbolic link"})
+			return nil
+		}
 		if d.IsDir() {
 			if ignoreDir(d.Name()) {
 				return filepath.SkipDir
@@ -95,9 +99,15 @@ func Walk(root string, opt Options) (Result, error) {
 }
 
 func readFile(abs, rel string, maxBytes int64) (File, error) {
-	st, err := os.Stat(abs)
+	st, err := os.Lstat(abs)
 	if err != nil {
 		return File{}, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return File{RelPath: rel, AbsPath: abs, Skipped: true, SkipWhy: "symbolic link"}, nil
+	}
+	if !st.Mode().IsRegular() {
+		return File{RelPath: rel, AbsPath: abs, Skipped: true, SkipWhy: "not a regular file"}, nil
 	}
 	f := File{
 		RelPath:  rel,
@@ -111,9 +121,26 @@ func readFile(abs, rel string, maxBytes int64) (File, error) {
 		f.SkipWhy = "file exceeds size limit"
 		return f, nil
 	}
-	raw, err := os.ReadFile(abs)
+	fhandle, err := os.Open(abs)
 	if err != nil {
 		return File{}, err
+	}
+	defer fhandle.Close()
+	opened, err := fhandle.Stat()
+	if err != nil {
+		return File{}, err
+	}
+	if !opened.Mode().IsRegular() || opened.Mode()&os.ModeSymlink != 0 {
+		return File{RelPath: rel, AbsPath: abs, Skipped: true, SkipWhy: "symbolic link"}, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(fhandle, maxBytes+1))
+	if err != nil {
+		return File{}, err
+	}
+	if int64(len(raw)) > maxBytes {
+		f.Skipped = true
+		f.SkipWhy = "file exceeds size limit"
+		return f, nil
 	}
 	if isBinary(raw) {
 		f.IsBinary = true
