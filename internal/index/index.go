@@ -9,6 +9,7 @@ import (
 
 	"projectdoc/internal/chunk"
 	"projectdoc/internal/neev"
+	"projectdoc/internal/tokens"
 )
 
 type Record struct {
@@ -25,28 +26,39 @@ type Hit struct {
 	Score float64
 }
 
+// maxBatchTokens keeps one embedding request well inside typical
+// per-minute token quotas.
+const maxBatchTokens = 12000
+
 func Build(ctx context.Context, client *neev.Client, chunks []chunk.Chunk, batchSize int) (*Store, error) {
+	return BuildWithProgress(ctx, client, chunks, batchSize, nil)
+}
+
+// BuildWithProgress embeds chunks in batches and reports how many are done.
+func BuildWithProgress(ctx context.Context, client *neev.Client, chunks []chunk.Chunk, batchSize int, progress func(done, total int)) (*Store, error) {
 	if batchSize <= 0 {
 		batchSize = 16
 	}
 	store := &Store{}
 	for i := 0; i < len(chunks); {
-		end := i + batchSize
-		if end > len(chunks) {
-			end = len(chunks)
-		}
-		inputs := make([]string, end-i)
-		for j := i; j < end; j++ {
-			inputs[j-i] = embedText(chunks[j])
+		var inputs []string
+		used := 0
+		end := i
+		for end < len(chunks) && end-i < batchSize {
+			text := embedText(chunks[end])
+			cost := tokens.Estimate(text)
+			if end > i && used+cost > maxBatchTokens {
+				break
+			}
+			inputs = append(inputs, text)
+			used += cost
+			end++
 		}
 		vecs, err := client.Embed(ctx, inputs)
 		if err != nil {
 			var split *neev.NeedSplitError
 			if errorsAsSplit(err, &split) && end-i > 1 {
 				batchSize = (end - i) / 2
-				if batchSize < 1 {
-					batchSize = 1
-				}
 				continue
 			}
 			return nil, err
@@ -55,6 +67,9 @@ func Build(ctx context.Context, client *neev.Client, chunks []chunk.Chunk, batch
 			store.Records = append(store.Records, Record{Chunk: chunks[i+j], Vector: vec})
 		}
 		i = end
+		if progress != nil {
+			progress(i, len(chunks))
+		}
 	}
 	return store, nil
 }

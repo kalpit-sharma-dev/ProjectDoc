@@ -18,6 +18,7 @@ type Client struct {
 	cfg    config.Config
 	http   *http.Client
 	budget Budget
+	limit  *limiter
 }
 
 type Budget struct {
@@ -41,10 +42,9 @@ type ChatResult struct {
 
 func New(cfg config.Config) *Client {
 	return &Client{
-		cfg: cfg,
-		http: &http.Client{
-			Timeout: cfg.HTTPTimeout,
-		},
+		cfg:   cfg,
+		http:  newHTTPClient(cfg),
+		limit: &limiter{rpm: cfg.RequestsPerMinute, window: 61 * time.Second},
 		budget: Budget{
 			PromptTokens:     cfg.MaxPromptTokens,
 			CompletionTokens: cfg.MaxCompletionToks,
@@ -101,7 +101,7 @@ func (c *Client) Chat(ctx context.Context, system, user string) (ChatResult, err
 			lastErr = apiError("chat", status, raw, err)
 		}
 
-		if isAuthError(status, raw) {
+		if isAuthError(status, raw) || isCertError(err) || ctx.Err() != nil {
 			return ChatResult{Attempts: attempts, Reductions: reductions}, lastErr
 		}
 
@@ -161,10 +161,14 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 			return out, nil
 		}
 		lastErr := apiError("embeddings", status, raw, err)
-		if isAuthError(status, raw) {
+		if isAuthError(status, raw) || isCertError(err) || ctx.Err() != nil {
 			return nil, lastErr
 		}
 		if shouldShrink(status, raw, lastErr) {
+			// Halve a large batch first; trimming every input would lose content.
+			if len(batch) > 4 {
+				return nil, &NeedSplitError{Err: lastErr}
+			}
 			if charLimit > 400 {
 				charLimit = charLimit / 2
 				continue
@@ -214,6 +218,8 @@ type embedResponse struct {
 	} `json:"data"`
 }
 
+// post sends one request, waiting out HTTP 429 rate limits and resending
+// the same body.
 func (c *Client) post(ctx context.Context, base, path, apiKey string, payload any) ([]byte, int, error) {
 	if base == "" {
 		return nil, 0, fmt.Errorf("neev base URL is empty")
@@ -226,9 +232,36 @@ func (c *Client) post(ctx context.Context, base, path, apiKey string, payload an
 	if err != nil {
 		return nil, 0, err
 	}
+	cost := tokens.Estimate(string(buf))
+	for waits := 0; ; waits++ {
+		for {
+			d := c.limit.reserve(apiKey, cost)
+			if d <= 0 {
+				break
+			}
+			if err := wait(ctx, d); err != nil {
+				return nil, 0, err
+			}
+		}
+		raw, status, header, err := c.send(ctx, url, apiKey, buf)
+		if err != nil {
+			return nil, status, explainCertError(err)
+		}
+		if status == http.StatusTooManyRequests && waits < maxRateLimitWaits {
+			c.limit.pause(apiKey, retryAfter(header, waits, c.limit.window))
+			continue
+		}
+		if status >= 200 && status < 300 {
+			c.limit.observe(apiKey, header)
+		}
+		return raw, status, nil
+	}
+}
+
+func (c *Client) send(ctx context.Context, url, apiKey string, buf []byte) ([]byte, int, http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -243,14 +276,14 @@ func (c *Client) post(ctx context.Context, base, path, apiKey string, payload an
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, nil, err
 	}
-	return raw, resp.StatusCode, nil
+	return raw, resp.StatusCode, resp.Header, nil
 }
 
 func fitPrompt(system, user string, budget int) (string, string) {

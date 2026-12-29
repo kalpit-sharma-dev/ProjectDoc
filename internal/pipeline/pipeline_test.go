@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"projectdoc/internal/config"
 	"projectdoc/internal/docs"
 	"projectdoc/internal/mockneev"
 	"projectdoc/internal/neev"
+	"projectdoc/internal/tokens"
 )
 
 func TestPipelineCompletesSampleDocs(t *testing.T) {
@@ -60,4 +62,14 @@ func TestPipelineCompletesSampleDocs(t *testing.T) {
 
 func clientHTTPTimeout(c *neev.Client) {
 	_ = c
+}
+
+func TestFitSectionsLeaveRoomForEvidence(t *testing.T) {
+	big := strings.Repeat("inventory entry\n", 5000)
+	if n := tokens.Estimate(fitSection(big, 3600)); n > 3700 {
+		t.Fatalf("inventory section too large: %d", n)
+	}
+	if got := fitRecent(big+"newest", 1200); !strings.HasSuffix(got, "newest") || tokens.Estimate(got) > 1200 {
+		t.Fatal("prior notes should keep the newest text within budget")
+	}
 }

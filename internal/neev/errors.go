@@ -2,6 +2,7 @@ package neev
 
 import (
 	"strings"
+	"unicode/utf8"
 )
 
 func shouldShrink(status int, raw []byte, err error) bool {
@@ -27,8 +28,10 @@ func shouldShrink(status int, raw []byte, err error) bool {
 		}
 		return true
 	}
-	if status == 429 && limitish {
-		return true
+	if status == 429 {
+		// Reached only after waiting out the rate limit. Shrinking helps only
+		// when one request is larger than the whole token quota.
+		return containsAny(text, "token", "tpm")
 	}
 	return limitish && (status == 422 || status == 500)
 }
@@ -45,7 +48,7 @@ func isRetryable(status int, err error) bool {
 	if err != nil && status == 0 {
 		return true
 	}
-	return status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+	return status == 408 || status == 500 || status == 502 || status == 503 || status == 504
 }
 
 func containsAny(text string, needles ...string) bool {
@@ -60,6 +63,9 @@ func containsAny(text string, needles ...string) bool {
 func trimChars(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
 	}
 	return s[:max]
 }

@@ -61,7 +61,12 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 
 	logf("Chunking source and building the embedding index")
 	chunks := chunk.Split(walked.Files, 650, 80)
-	store, err := index.Build(ctx, client, chunks, 12)
+	ctx = neev.WithLogger(ctx, logf)
+	store, err := index.BuildWithProgress(ctx, client, chunks, 64, func(done, total int) {
+		if done < total {
+			logf(fmt.Sprintf("Embedded %d of %d chunks", done, total))
+		}
+	})
 	if err != nil {
 		return Result{}, fmt.Errorf("embedding index: %w", err)
 	}
@@ -75,6 +80,7 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 	inventoryJSON := inv.CompactJSON()
 	prior := "Static discovery is complete. Later documents must stay consistent with PROJECT_INVENTORY.md."
 	enhanced := map[string]bool{}
+	queries := embedQueries(ctx, client)
 
 	round := 0
 	for {
@@ -93,12 +99,13 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 				continue
 			}
 			logf("Writing " + art.File)
-			evidence, err := retrieve(ctx, client, store, art.Query, 10)
+			evidence, err := retrieve(ctx, client, store, queries, art.Query, 10)
 			if err != nil {
 				logf("retrieval failed for " + art.File + ": " + err.Error())
 				continue
 			}
-			prompt := userPrompt(art.Phase, art.File, art.Title, art.Query, inventoryJSON, prior, evidence)
+			budget := client.Budget().PromptTokens
+			prompt := userPrompt(art.Phase, art.File, art.Title, art.Query, fitSection(inventoryJSON, budget*3/10), fitRecent(prior, budget/10), evidence)
 			res, err := client.Chat(ctx, systemPrompt, prompt)
 			if err != nil {
 				logf(fmt.Sprintf("%s model call failed after %d attempts: %v", art.File, res.Attempts, err))
@@ -156,14 +163,40 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 	}
 }
 
-func retrieve(ctx context.Context, client *neev.Client, store *index.Store, query string, k int) (string, error) {
-	vecs, err := client.Embed(ctx, []string{query})
-	if err != nil {
-		return "", err
+// embedQueries embeds every retrieval query in one request to save quota.
+// On failure retrieve falls back to embedding queries one at a time.
+func embedQueries(ctx context.Context, client *neev.Client) map[string][]float32 {
+	cache := map[string][]float32{}
+	var list []string
+	seen := map[string]bool{}
+	for _, art := range docs.Package() {
+		if art.File == "ANALYSIS_STATUS.md" || seen[art.Query] {
+			continue
+		}
+		seen[art.Query] = true
+		list = append(list, art.Query)
 	}
-	var q []float32
-	if len(vecs) > 0 {
-		q = vecs[0]
+	vecs, err := client.Embed(ctx, list)
+	if err != nil {
+		return cache
+	}
+	for i, q := range list {
+		cache[q] = vecs[i]
+	}
+	return cache
+}
+
+func retrieve(ctx context.Context, client *neev.Client, store *index.Store, cache map[string][]float32, query string, k int) (string, error) {
+	q, ok := cache[query]
+	if !ok {
+		vecs, err := client.Embed(ctx, []string{query})
+		if err != nil {
+			return "", err
+		}
+		if len(vecs) > 0 {
+			q = vecs[0]
+		}
+		cache[query] = q
 	}
 	hits := store.Search(query, q, k)
 	var b strings.Builder

@@ -29,6 +29,11 @@ type Config struct {
 	MaxFileBytes      int64
 	OutputRoot        string
 	GitHubToken       string
+
+	TLSFingerprint    string
+	TLSCAFile         string
+	RequestsPerMinute int
+	JobTimeout        time.Duration
 }
 
 func Load() Config {
@@ -51,6 +56,10 @@ func Load() Config {
 		MaxFileBytes:      int64(envInt("PROJECTDOC_MAX_FILE_KB", 512)) * 1024,
 		OutputRoot:        envOr("PROJECTDOC_OUTPUT_ROOT", "out"),
 		GitHubToken:       os.Getenv("GITHUB_TOKEN"),
+
+		TLSFingerprint:    strings.TrimSpace(os.Getenv("NEEV_TLS_FINGERPRINT")),
+		TLSCAFile:         strings.TrimSpace(os.Getenv("NEEV_TLS_CA_FILE")),
+		RequestsPerMinute: envInt("NEEV_REQUESTS_PER_MINUTE", 0),
 	}
 	if cfg.EmbeddingAPIKey == "" {
 		cfg.EmbeddingAPIKey = cfg.ChatAPIKey
@@ -59,6 +68,15 @@ func Load() Config {
 		cfg.EmbeddingBaseURL = cfg.ChatBaseURL
 	}
 	cfg.Mock = envBool("PROJECTDOC_MOCK", false) || cfg.ChatBaseURL == ""
+	// Live gateways often rate-limit, so a real run gets a longer deadline.
+	jobMinutes := 180
+	if cfg.Mock {
+		jobMinutes = 45
+	}
+	if v := envInt("PROJECTDOC_JOB_TIMEOUT_MINUTES", 0); v > 0 {
+		jobMinutes = v
+	}
+	cfg.JobTimeout = time.Duration(jobMinutes) * time.Minute
 	return cfg
 }
 

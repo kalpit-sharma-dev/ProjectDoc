@@ -247,7 +247,11 @@ func (s *Server) runJob(job *Job, projectPath, work, githubRepo, displayRoot str
 		job.Phase = msg
 		s.mu.Unlock()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), jobTimeout)
+	timeout := jobTimeout
+	if s.cfg.JobTimeout > 0 {
+		timeout = s.cfg.JobTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if githubRepo != "" {
 		logf("Cloning github.com/" + githubRepo)

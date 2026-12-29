@@ -1,5 +1,7 @@
 package pipeline
 
+import "projectdoc/internal/tokens"
+
 const systemPrompt = `You are a Principal Software Architect, Staff Engineer, and Technical Documentation Specialist.
 
 Reverse-engineer the supplied software project and write enterprise-grade Markdown documentation for experienced engineers.
@@ -25,4 +27,20 @@ func userPrompt(phase, file, title, query, inventory, prior, evidence string) st
 		"BEGIN_INVENTORY_JSON\n" + inventory + "\nEND_INVENTORY_JSON\n\n" +
 		"BEGIN_PRIOR_NOTES\n" + prior + "\nEND_PRIOR_NOTES\n\n" +
 		"BEGIN_EVIDENCE\n" + evidence + "\nEND_EVIDENCE\n"
+}
+
+// fitSection keeps one prompt section within its share of the budget, so a
+// large inventory cannot push the retrieved evidence out of the prompt.
+func fitSection(s string, budget int) string {
+	return tokens.Truncate(s, max(budget, 100))
+}
+
+// fitRecent keeps the newest part of the notes from earlier documents.
+func fitRecent(s string, budget int) string {
+	keep := max(budget, 100) * 3
+	r := []rune(s)
+	if len(r) <= keep {
+		return s
+	}
+	return string(r[len(r)-keep:])
 }

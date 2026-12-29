@@ -131,8 +131,12 @@ func mock(args []string) {
 
 func clientFor(cfg config.Config) (*neev.Client, func()) {
 	if !cfg.Mock {
+		if err := neev.ValidateTLS(cfg); err != nil {
+			log.Fatal(err)
+		}
 		return neev.New(cfg), func() {}
 	}
+	cfg.TLSFingerprint, cfg.TLSCAFile, cfg.RequestsPerMinute = "", "", 0
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)

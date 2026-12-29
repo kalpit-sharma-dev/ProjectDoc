@@ -55,6 +55,10 @@ Copy `.env.example` and export the variables in your shell. Names only are liste
 | `NEEV_EMBEDDING_API_KEY` | Embedding API credential |
 | `NEEV_EMBEDDING_MODEL` | Embedding model id |
 | `NEEV_ORG_ID` / `NEEV_PROJECT_ID` | Optional gateway headers |
+| `NEEV_TLS_FINGERPRINT` | Optional fingerprint of a trusted internal or self-signed certificate |
+| `NEEV_TLS_CA_FILE` | Optional path to a PEM file with the internal CA or server certificate |
+| `NEEV_REQUESTS_PER_MINUTE` | Optional cap on Neev requests per minute for each API key |
+| `PROJECTDOC_JOB_TIMEOUT_MINUTES` | Web job deadline (default 180 with live Neev, 45 with the mock) |
 | `NEEV_MAX_PROMPT_TOKENS` | Starting prompt budget before any shrink |
 | `NEEV_MAX_COMPLETION_TOKENS` | Starting completion budget |
 | `NEEV_MIN_PROMPT_TOKENS` | Smallest prompt budget allowed during retries |
@@ -63,6 +67,22 @@ Copy `.env.example` and export the variables in your shell. Names only are liste
 The client speaks the OpenAI-compatible shapes `POST /v1/chat/completions` and `POST /v1/embeddings`. If the bank gateway uses a different path prefix, set the base URL to the prefix that already includes `/v1`, or to the host root and ProjectDoc will append `/v1`.
 
 When `NEEV_CHAT_BASE_URL` is unset, ProjectDoc starts an in-process mock of both APIs so you can still generate a documentation package from the static inventory. Mock drafts are labelled in the generated files. Connect the bank APIs to replace those drafts with live model analysis.
+
+### Internal or self-signed certificates
+
+ProjectDoc verifies TLS certificates normally by default. If an internal gateway fails with `x509: certificate is not standards compliant` or `certificate signed by unknown authority`, the error in the run log shows the certificate's fingerprints.
+
+Compare the SHA-1 fingerprint with the one your gateway team or Postman console reports. If they match, trust that exact certificate and restart ProjectDoc:
+
+```bash
+export NEEV_TLS_FINGERPRINT='AB:CD:...'
+```
+
+SHA-256 and SHA-1 fingerprints are both accepted. Separate several fingerprints with commas if the chat and embedding hosts use different certificates. Update the value when the certificate is renewed.
+
+To trust an internal CA instead, set `NEEV_TLS_CA_FILE=/path/to/ca.pem`. Certificates issued by that CA must name the host used in the base URL.
+
+These settings apply only to the configured Neev hosts. Expired certificates and any certificate you did not configure are still rejected.
 
 ## Run the web app
 
@@ -113,7 +133,13 @@ go run ./cmd/projectdoc mock-neev --addr 127.0.0.1:43148
 5. Repeat until the call succeeds or the minimum budget is reached.
 6. If a document still fails, retry it on the next round. Baseline files from static discovery remain on disk so the package can still be completed.
 
-Authentication failures are not retried by shrinking.
+Authentication and certificate failures are not retried.
+
+## Rate-limit handling
+
+On HTTP 429, ProjectDoc waits for the period in `Retry-After`, or backs off for up to about a minute, and resends the same request. The wait appears in the run log. The token budget is reduced only if a token-quota 429 persists after several waits.
+
+When the gateway reports remaining requests or tokens in `x-ratelimit-*` headers, ProjectDoc pauses before exceeding them. Embeddings are sent in batches, and all retrieval queries share one request.
 
 ## Tests
 
