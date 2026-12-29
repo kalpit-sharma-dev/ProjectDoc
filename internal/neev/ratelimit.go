@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"projectdoc/internal/logging"
 )
 
 const maxRateLimitWaits = 4
@@ -151,6 +153,7 @@ func wait(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
 	}
+	logging.From(ctx).Warn("waiting for neev rate limit", "wait", d.Round(time.Millisecond))
 	logTo(ctx, "Neev rate limit reached; waiting %s before the next request", d.Round(time.Second))
 	t := time.NewTimer(d)
 	defer t.Stop()

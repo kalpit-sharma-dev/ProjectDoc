@@ -141,6 +141,19 @@ On HTTP 429, ProjectDoc waits for the period in `Retry-After`, or backs off for 
 
 When the gateway reports remaining requests or tokens in `x-ratelimit-*` headers, ProjectDoc pauses before exceeding them. Embeddings are sent in batches, and all retrieval queries share one request.
 
+## Logging
+
+ProjectDoc writes structured logs to the terminal and appends them to `logs/projectdoc.log`.
+
+| Variable | Purpose |
+| --- | --- |
+| `PROJECTDOC_LOG_LEVEL` | `debug`, `info` (default), `warn` or `error` |
+| `PROJECTDOC_LOG_FILE` | Log file path, or `off` to log to the terminal only |
+
+The logs cover startup settings, each job and document, and every Neev request with its status, duration, model, token usage and remaining quota. Retries, token reductions and rate-limit waits are logged as warnings and also appear in the web run log. Use `PROJECTDOC_LOG_LEVEL=debug` to include skipped files, retrieved chunks and routine HTTP polling.
+
+API keys, prompts and generated content are not logged. Error responses from Neev are logged with credentials masked. A log file larger than 20 MB is moved to `projectdoc.log.1` at the next start.
+
 ## Tests
 
 ```bash

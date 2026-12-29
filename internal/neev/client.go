@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"projectdoc/internal/config"
+	"projectdoc/internal/logging"
 	"projectdoc/internal/tokens"
 )
 
@@ -41,6 +43,7 @@ type ChatResult struct {
 }
 
 func New(cfg config.Config) *Client {
+	logging.AddSecrets(cfg.ChatAPIKey, cfg.EmbeddingAPIKey)
 	return &Client{
 		cfg:   cfg,
 		http:  newHTTPClient(cfg),
@@ -82,7 +85,18 @@ func (c *Client) Chat(ctx context.Context, system, user string) (ChatResult, err
 			}
 			if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
 				lastErr = fmt.Errorf("neev chat returned an empty completion")
+				reason := ""
+				if len(parsed.Choices) > 0 {
+					reason = parsed.Choices[0].FinishReason
+				}
+				logging.From(ctx).Warn("neev chat returned an empty completion", "attempt", attempts, "finish_reason", reason)
 			} else {
+				logging.From(ctx).Info("neev chat completed", "attempt", attempts, "reductions", reductions,
+					"prompt_tokens", parsed.Usage.PromptTokens, "completion_tokens", parsed.Usage.CompletionTokens,
+					"finish_reason", parsed.Choices[0].FinishReason)
+				if parsed.Choices[0].FinishReason == "length" {
+					logTo(ctx, "Warning: the model hit its output limit, so this document may be cut short. Raise NEEV_MAX_COMPLETION_TOKENS if needed.")
+				}
 				// Recover a little budget after a successful call so later phases
 				// are not stuck at the smallest window.
 				if promptBudget < c.budget.PromptTokens {
@@ -115,10 +129,14 @@ func (c *Client) Chat(ctx context.Context, system, user string) (ChatResult, err
 			c.budget.PromptTokens = promptBudget
 			c.budget.CompletionTokens = completionBudget
 			reductions++
+			logging.From(ctx).Warn("reducing chat token budget", "attempt", attempts, "status", status,
+				"prompt_budget", promptBudget, "completion_budget", nextCompletion)
+			logTo(ctx, "Neev rejected the chat request (HTTP %d); retrying with a smaller budget of %d prompt tokens", status, promptBudget)
 			continue
 		}
 
 		if isRetryable(status, lastErr) && attempts < 8 {
+			logRetry(ctx, "chat", attempts, status)
 			sleep(ctx, attempts)
 			continue
 		}
@@ -151,6 +169,8 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 			if len(parsed.Data) != len(trimmed) {
 				return nil, fmt.Errorf("embedding count mismatch: got %d want %d", len(parsed.Data), len(trimmed))
 			}
+			logging.From(ctx).Debug("neev embeddings completed", "inputs", len(parsed.Data),
+				"dimensions", len(parsed.Data[0].Embedding), "total_tokens", parsed.Usage.TotalTokens)
 			out := make([][]float32, len(parsed.Data))
 			for _, item := range parsed.Data {
 				if item.Index < 0 || item.Index >= len(out) {
@@ -167,10 +187,14 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 		if shouldShrink(status, raw, lastErr) {
 			// Halve a large batch first; trimming every input would lose content.
 			if len(batch) > 4 {
+				logging.From(ctx).Warn("splitting embedding batch", "inputs", len(batch), "status", status)
+				logTo(ctx, "Neev rejected an embedding batch of %d (HTTP %d); retrying with smaller batches", len(batch), status)
 				return nil, &NeedSplitError{Err: lastErr}
 			}
 			if charLimit > 400 {
 				charLimit = charLimit / 2
+				logging.From(ctx).Warn("shortening embedding inputs", "attempt", attempts, "status", status, "max_chars", charLimit)
+				logTo(ctx, "Neev rejected an embedding request (HTTP %d); retrying with inputs cut to %d characters", status, charLimit)
 				continue
 			}
 			if len(batch) > 1 {
@@ -181,6 +205,7 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 			return nil, lastErr
 		}
 		if isRetryable(status, lastErr) && attempts < 8 {
+			logRetry(ctx, "embeddings", attempts, status)
 			sleep(ctx, attempts)
 			continue
 		}
@@ -202,8 +227,36 @@ type chatRequest struct {
 
 type chatResponse struct {
 	Choices []struct {
-		Message Message `json:"message"`
+		Message      Message `json:"message"`
+		FinishReason string  `json:"finish_reason"`
 	} `json:"choices"`
+	Usage usage `json:"usage"`
+}
+
+type usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// UnmarshalJSON ignores unexpected shapes, since usage is only for logs.
+func (u *usage) UnmarshalJSON(b []byte) error {
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return nil
+	}
+	get := func(k string) int { f, _ := m[k].(float64); return int(f) }
+	u.PromptTokens, u.CompletionTokens, u.TotalTokens = get("prompt_tokens"), get("completion_tokens"), get("total_tokens")
+	return nil
+}
+
+func logRetry(ctx context.Context, kind string, attempt, status int) {
+	logging.From(ctx).Warn("retrying neev request", "api", kind, "attempt", attempt, "status", status)
+	cause := "a network error"
+	if status != 0 {
+		cause = fmt.Sprintf("HTTP %d", status)
+	}
+	logTo(ctx, "Neev %s request failed with %s; retrying (attempt %d of 8)", kind, cause, attempt+1)
 }
 
 type embedRequest struct {
@@ -216,6 +269,7 @@ type embedResponse struct {
 		Index     int       `json:"index"`
 		Embedding []float32 `json:"embedding"`
 	} `json:"data"`
+	Usage usage `json:"usage"`
 }
 
 // post sends one request, waiting out HTTP 429 rate limits and resending
@@ -233,6 +287,13 @@ func (c *Client) post(ctx context.Context, base, path, apiKey string, payload an
 		return nil, 0, err
 	}
 	cost := tokens.Estimate(string(buf))
+	logger := logging.From(ctx).With("url", logging.SafeURL(url))
+	switch p := payload.(type) {
+	case chatRequest:
+		logger = logger.With("model", p.Model, "max_tokens", p.MaxTokens)
+	case embedRequest:
+		logger = logger.With("model", p.Model, "inputs", len(p.Input))
+	}
 	for waits := 0; ; waits++ {
 		for {
 			d := c.limit.reserve(apiKey, cost)
@@ -243,10 +304,16 @@ func (c *Client) post(ctx context.Context, base, path, apiKey string, payload an
 				return nil, 0, err
 			}
 		}
+		logger.Debug("sending neev request", "request_bytes", len(buf), "estimated_tokens", cost)
+		start := time.Now()
 		raw, status, header, err := c.send(ctx, url, apiKey, buf)
+		took := time.Since(start).Round(time.Millisecond)
 		if err != nil {
-			return nil, status, explainCertError(err)
+			err = explainCertError(err)
+			logger.Error("neev request failed", "duration", took, "request_bytes", len(buf), "error", err)
+			return nil, status, err
 		}
+		logResponse(ctx, logger, status, took, len(buf), raw, header)
 		if status == http.StatusTooManyRequests && waits < maxRateLimitWaits {
 			c.limit.pause(apiKey, retryAfter(header, waits, c.limit.window))
 			continue
@@ -256,6 +323,33 @@ func (c *Client) post(ctx context.Context, base, path, apiKey string, payload an
 		}
 		return raw, status, nil
 	}
+}
+
+// logResponse records the outcome of one call. Prompts and successful
+// responses are left out because they contain source code.
+func logResponse(ctx context.Context, logger *slog.Logger, status int, took time.Duration, sent int, raw []byte, h http.Header) {
+	attrs := []any{"status", status, "duration", took, "request_bytes", sent, "response_bytes", len(raw)}
+	if id := h.Get("x-litellm-call-id"); id != "" {
+		attrs = append(attrs, "call_id", id)
+	} else if id := h.Get("x-request-id"); id != "" {
+		attrs = append(attrs, "request_id", id)
+	}
+	if v, ok := headerInt(h, "x-ratelimit-api_key-remaining-requests", "x-ratelimit-remaining-requests"); ok {
+		attrs = append(attrs, "remaining_requests", v)
+	}
+	if v, ok := headerInt(h, "x-ratelimit-api_key-remaining-tokens", "x-ratelimit-remaining-tokens"); ok {
+		attrs = append(attrs, "remaining_tokens", v)
+	}
+	if v := h.Get("Retry-After"); v != "" {
+		attrs = append(attrs, "retry_after", v)
+	}
+	if status >= 200 && status < 300 {
+		logger.Log(ctx, slog.LevelInfo, "neev request", attrs...)
+		return
+	}
+	body := logging.Redact(strings.TrimSpace(string(raw)))
+	attrs = append(attrs, "error_body", trimChars(body, 1000))
+	logger.Log(ctx, slog.LevelWarn, "neev request rejected", attrs...)
 }
 
 func (c *Client) send(ctx context.Context, url, apiKey string, buf []byte) ([]byte, int, http.Header, error) {
@@ -321,7 +415,7 @@ func apiError(kind string, status int, raw []byte, err error) error {
 	if err != nil {
 		return fmt.Errorf("neev %s request failed: %w", kind, err)
 	}
-	msg := strings.TrimSpace(string(raw))
+	msg := logging.Redact(strings.TrimSpace(string(raw)))
 	if len(msg) > 500 {
 		msg = msg[:500]
 	}

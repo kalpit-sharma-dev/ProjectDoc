@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"projectdoc/internal/clone"
 	"projectdoc/internal/config"
+	"projectdoc/internal/logging"
 	"projectdoc/internal/mockneev"
 	"projectdoc/internal/neev"
 	"projectdoc/internal/pipeline"
@@ -48,6 +50,7 @@ func serve(args []string) {
 	addr := fsFlags.String("addr", "", "listen address")
 	_ = fsFlags.Parse(args)
 	cfg := config.Load()
+	defer setupLogging(cfg)()
 	if *addr != "" {
 		cfg.ListenAddr = *addr
 	}
@@ -66,12 +69,13 @@ func serve(args []string) {
 		if cfg.Mock {
 			mode = "local Neev mock"
 		}
-		log.Printf("ProjectDoc listening on http://%s (%s)", cfg.ListenAddr, mode)
+		slog.Info("ProjectDoc listening", "url", "http://"+cfg.ListenAddr, "mode", mode, "job_timeout", cfg.JobTimeout)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
 	}()
 	wait()
+	slog.Info("ProjectDoc shutting down")
 	_ = httpSrv.Close()
 }
 
@@ -82,6 +86,7 @@ func analyze(args []string) {
 	out := fsFlags.String("out", "out/docs", "documentation output directory")
 	_ = fsFlags.Parse(args)
 	cfg := config.Load()
+	defer setupLogging(cfg)()
 	client, stop := clientFor(cfg)
 	defer stop()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -103,7 +108,7 @@ func analyze(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		log.Printf("cloned github.com/%s", repo.Display)
+		slog.Info("clone complete", "repo", repo.Display)
 		projectPath = dest
 		displayRoot = "github.com/" + repo.Display
 	}
@@ -113,12 +118,21 @@ func analyze(args []string) {
 		OutputDir:    *out,
 		MaxFiles:     cfg.MaxFiles,
 		MaxFileBytes: cfg.MaxFileBytes,
-		Log:          func(msg string) { log.Print(msg) },
 	})
+	if err != nil {
+		slog.Error("analysis failed", "error", err)
+		os.Exit(1)
+	}
+	slog.Info("wrote documentation", "output", res.OutputDir, "rounds", res.Rounds)
+}
+
+func setupLogging(cfg config.Config) func() {
+	logging.AddSecrets(cfg.ChatAPIKey, cfg.EmbeddingAPIKey, cfg.GitHubToken)
+	closeLog, err := logging.Setup(cfg.LogLevel, cfg.LogFile)
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("wrote documentation to %s in %d round(s)", res.OutputDir, res.Rounds)
+	return closeLog
 }
 
 func mock(args []string) {
@@ -132,8 +146,23 @@ func mock(args []string) {
 func clientFor(cfg config.Config) (*neev.Client, func()) {
 	if !cfg.Mock {
 		if err := neev.ValidateTLS(cfg); err != nil {
-			log.Fatal(err)
+			slog.Error("invalid TLS settings", "error", err)
+			os.Exit(1)
 		}
+		trust := "system"
+		switch {
+		case cfg.TLSFingerprint != "" && cfg.TLSCAFile != "":
+			trust = "fingerprint+ca-file"
+		case cfg.TLSFingerprint != "":
+			trust = "fingerprint"
+		case cfg.TLSCAFile != "":
+			trust = "ca-file"
+		}
+		slog.Info("neev configuration",
+			"chat_url", logging.SafeURL(cfg.ChatBaseURL), "chat_model", cfg.ChatModel, "chat_key_set", cfg.ChatAPIKey != "",
+			"embedding_url", logging.SafeURL(cfg.EmbeddingBaseURL), "embedding_model", cfg.EmbeddingModel, "embedding_key_set", cfg.EmbeddingAPIKey != "",
+			"tls_trust", trust, "http_timeout", cfg.HTTPTimeout, "requests_per_minute", cfg.RequestsPerMinute,
+			"max_prompt_tokens", cfg.MaxPromptTokens, "max_completion_tokens", cfg.MaxCompletionToks, "min_prompt_tokens", cfg.MinPromptTokens)
 		return neev.New(cfg), func() {}
 	}
 	cfg.TLSFingerprint, cfg.TLSCAFile, cfg.RequestsPerMinute = "", "", 0

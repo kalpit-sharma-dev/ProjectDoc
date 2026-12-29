@@ -34,6 +34,8 @@ type Config struct {
 	TLSCAFile         string
 	RequestsPerMinute int
 	JobTimeout        time.Duration
+	LogLevel          string
+	LogFile           string
 }
 
 func Load() Config {
@@ -60,6 +62,8 @@ func Load() Config {
 		TLSFingerprint:    strings.TrimSpace(os.Getenv("NEEV_TLS_FINGERPRINT")),
 		TLSCAFile:         strings.TrimSpace(os.Getenv("NEEV_TLS_CA_FILE")),
 		RequestsPerMinute: envInt("NEEV_REQUESTS_PER_MINUTE", 0),
+		LogLevel:          envOr("PROJECTDOC_LOG_LEVEL", "info"),
+		LogFile:           envOr("PROJECTDOC_LOG_FILE", "logs/projectdoc.log"),
 	}
 	if cfg.EmbeddingAPIKey == "" {
 		cfg.EmbeddingAPIKey = cfg.ChatAPIKey

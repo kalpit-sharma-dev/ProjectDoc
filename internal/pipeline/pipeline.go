@@ -12,6 +12,7 @@ import (
 	"projectdoc/internal/chunk"
 	"projectdoc/internal/docs"
 	"projectdoc/internal/index"
+	"projectdoc/internal/logging"
 	"projectdoc/internal/neev"
 	"projectdoc/internal/scan"
 	"projectdoc/internal/tokens"
@@ -33,10 +34,17 @@ type Result struct {
 }
 
 func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) {
-	logf := opt.Log
-	if logf == nil {
-		logf = func(string) {}
+	started := time.Now()
+	logger := logging.From(ctx)
+	logf := func(msg string) {
+		msg = logging.Redact(msg)
+		logger.Info(msg)
+		if opt.Log != nil {
+			opt.Log(msg)
+		}
 	}
+	logger.Info("analysis started", "project", opt.ProjectPath, "output", opt.OutputDir,
+		"prompt_budget", client.Budget().PromptTokens, "completion_budget", client.Budget().CompletionTokens)
 	if opt.OutputDir == "" {
 		return Result{}, fmt.Errorf("output directory is required")
 	}
@@ -58,9 +66,22 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 		projectName = opt.DisplayRoot
 	}
 	logf(fmt.Sprintf("Discovered %d files, %d languages", inv.FileCount, len(inv.Languages)))
+	skipped := 0
+	for _, f := range walked.Files {
+		if f.Skipped {
+			skipped++
+			logger.Debug("file skipped", "file", f.RelPath, "reason", f.SkipWhy)
+		}
+	}
+	logger.Info("scan finished", "duration", time.Since(started).Round(time.Millisecond), "dirs", len(walked.Dirs), "skipped_files", skipped)
+	if walked.Truncated {
+		logger.Warn("scan stopped at the file limit", "max_files", opt.MaxFiles)
+	}
 
 	logf("Chunking source and building the embedding index")
 	chunks := chunk.Split(walked.Files, 650, 80)
+	logger.Info("source chunked", "chunks", len(chunks))
+	indexStart := time.Now()
 	ctx = neev.WithLogger(ctx, logf)
 	store, err := index.BuildWithProgress(ctx, client, chunks, 64, func(done, total int) {
 		if done < total {
@@ -71,6 +92,7 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 		return Result{}, fmt.Errorf("embedding index: %w", err)
 	}
 	logf(fmt.Sprintf("Indexed %d chunks", len(store.Records)))
+	logger.Info("embedding index built", "duration", time.Since(indexStart).Round(time.Millisecond))
 
 	logf("Writing baseline documentation from verified inventory")
 	if err := docs.WriteBaseline(opt.OutputDir, projectName, inv); err != nil {
@@ -99,15 +121,19 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 				continue
 			}
 			logf("Writing " + art.File)
-			evidence, err := retrieve(ctx, client, store, queries, art.Query, 10)
+			docStart := time.Now()
+			docCtx := logging.With(ctx, "doc", art.File, "round", round)
+			evidence, err := retrieve(docCtx, client, store, queries, art.Query, 10)
 			if err != nil {
+				logging.From(docCtx).Error("retrieval failed", "error", err)
 				logf("retrieval failed for " + art.File + ": " + err.Error())
 				continue
 			}
 			budget := client.Budget().PromptTokens
 			prompt := userPrompt(art.Phase, art.File, art.Title, art.Query, fitSection(inventoryJSON, budget*3/10), fitRecent(prior, budget/10), evidence)
-			res, err := client.Chat(ctx, systemPrompt, prompt)
+			res, err := client.Chat(docCtx, systemPrompt, prompt)
 			if err != nil {
+				logging.From(docCtx).Error("document model call failed", "attempts", res.Attempts, "error", err)
 				logf(fmt.Sprintf("%s model call failed after %d attempts: %v", art.File, res.Attempts, err))
 				continue
 			}
@@ -126,6 +152,7 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 				return Result{}, err
 			}
 			enhanced[art.File] = true
+			logging.From(docCtx).Info("document written", "duration", time.Since(docStart).Round(time.Millisecond), "bytes", len(combined))
 			prior = summarizePrior(prior, art.File, body)
 			if res.Reductions > 0 {
 				logf(fmt.Sprintf("%s succeeded after reducing token budget %d time(s)", art.File, res.Reductions))
@@ -139,10 +166,14 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 		pending = pendingEnhancement(enhanced)
 		status := fmt.Sprintf("Round %d finished at %s.\n\nFiles on disk still missing: %s\nDocuments waiting for a successful model pass: %s\n",
 			round, time.Now().Format(time.RFC3339), joinOrNone(missing), joinOrNone(pending))
-		_ = docs.WriteStatus(opt.OutputDir, status)
+		if err := docs.WriteStatus(opt.OutputDir, status); err != nil {
+			logger.Warn("cannot write analysis status", "error", err)
+		}
+		logger.Info("round finished", "round", round, "missing_files", len(missing), "pending_documents", len(pending))
 		if len(missing) == 0 && len(pending) == 0 {
 			_ = docs.WriteStatus(opt.OutputDir, fmt.Sprintf("Documentation completed in %d round(s).\n\nAll required Markdown files and Mermaid diagrams are present, and every document received a model pass.\n", round))
 			logf("Documentation completed")
+			logger.Info("analysis finished", "rounds", round, "duration", time.Since(started).Round(time.Millisecond))
 			return Result{OutputDir: opt.OutputDir, Inventory: inv, Rounds: round}, nil
 		}
 		if round >= 12 && len(missing) > 0 {
@@ -156,6 +187,7 @@ func Run(ctx context.Context, client *neev.Client, opt Options) (Result, error) 
 			if len(missing) == 0 {
 				_ = docs.WriteStatus(opt.OutputDir, fmt.Sprintf("Documentation package is complete after %d rounds. Model enhancement did not finish for: %s. Those files keep the static baseline grounded in the inventory.\n", round, joinOrNone(pendingEnhancement(enhanced))))
 				logf("Documentation package completed with baseline fallback")
+				logger.Warn("analysis finished with baseline fallback", "pending", strings.Join(pendingEnhancement(enhanced), ","), "duration", time.Since(started).Round(time.Millisecond))
 				return Result{OutputDir: opt.OutputDir, Inventory: inv, Rounds: round}, nil
 			}
 			return Result{OutputDir: opt.OutputDir, Inventory: inv, Rounds: round}, fmt.Errorf("documentation incomplete after %d rounds: %s", round, strings.Join(missing, ", "))
@@ -178,6 +210,7 @@ func embedQueries(ctx context.Context, client *neev.Client) map[string][]float32
 	}
 	vecs, err := client.Embed(ctx, list)
 	if err != nil {
+		logging.From(ctx).Warn("batched query embedding failed; falling back to single queries", "error", err)
 		return cache
 	}
 	for i, q := range list {
@@ -199,6 +232,9 @@ func retrieve(ctx context.Context, client *neev.Client, store *index.Store, cach
 		cache[query] = q
 	}
 	hits := store.Search(query, q, k)
+	if len(hits) > 0 {
+		logging.From(ctx).Debug("evidence retrieved", "hits", len(hits), "top_chunk", hits[0].Chunk.ID, "top_score", hits[0].Score)
+	}
 	var b strings.Builder
 	budget := client.Budget().PromptTokens / 2
 	used := 0

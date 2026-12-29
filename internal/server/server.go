@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	"projectdoc/internal/clone"
 	"projectdoc/internal/config"
+	"projectdoc/internal/logging"
 	"projectdoc/internal/neev"
 	"projectdoc/internal/pipeline"
 )
@@ -64,7 +66,47 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/health", s.health)
 	mux.HandleFunc("/api/jobs", s.jobsHandler)
 	mux.HandleFunc("/api/jobs/", s.jobHandler)
-	return mux
+	return logRequests(mux)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	body   string
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status >= 400 && r.body == "" {
+		r.body = strings.TrimSpace(string(b[:min(len(b), 300)]))
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+// logRequests records API calls. Routine polling is logged at debug level.
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		attrs := []any{"method", r.Method, "path", r.URL.Path, "status", rec.status, "duration", time.Since(start).Round(time.Millisecond)}
+		switch {
+		case rec.status >= 400:
+			slog.Warn("http request rejected", append(attrs, "reason", rec.body)...)
+		case r.Method == http.MethodGet && !strings.HasSuffix(r.URL.Path, "/download"):
+			slog.Debug("http request", attrs...)
+		default:
+			slog.Info("http request", attrs...)
+		}
+	})
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
@@ -188,8 +230,13 @@ func (s *Server) jobsHandler(w http.ResponseWriter, r *http.Request) {
 	s.pruneLocked()
 	s.mu.Unlock()
 
+	if source == "" {
+		source = "upload"
+	}
+	slog.Info("job accepted", "job", id, "source", source, "repo", githubRepo, "output", outDir)
+	snapshot := *job
 	go s.runJob(job, projectPath, work, githubRepo, displayRoot)
-	writeJSON(w, http.StatusAccepted, job)
+	writeJSON(w, http.StatusAccepted, &snapshot)
 }
 
 func (s *Server) admitLocked() error {
@@ -251,14 +298,18 @@ func (s *Server) runJob(job *Job, projectPath, work, githubRepo, displayRoot str
 	if s.cfg.JobTimeout > 0 {
 		timeout = s.cfg.JobTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(logging.With(context.Background(), "job", job.ID), timeout)
 	defer cancel()
+	logger := logging.From(ctx)
+	elapsed := func() time.Duration { return time.Since(job.CreatedAt).Round(time.Millisecond) }
 	if githubRepo != "" {
+		logger.Info("cloning repository", "repo", githubRepo)
 		logf("Cloning github.com/" + githubRepo)
 		if _, err := clone.GitHub(ctx, githubRepo, projectPath, clone.Options{
 			MaxFiles: s.cfg.MaxFiles,
 			MaxBytes: maxExtractBytes,
 		}); err != nil {
+			logger.Error("clone failed", "repo", githubRepo, "duration", elapsed(), "error", err)
 			s.mu.Lock()
 			job.Status = "failed"
 			job.Error = err.Error()
@@ -266,6 +317,7 @@ func (s *Server) runJob(job *Job, projectPath, work, githubRepo, displayRoot str
 			s.mu.Unlock()
 			return
 		}
+		logger.Info("clone complete", "repo", githubRepo, "duration", elapsed())
 		logf("Clone complete")
 	}
 	_, err := pipeline.Run(ctx, s.client, pipeline.Options{
@@ -276,12 +328,17 @@ func (s *Server) runJob(job *Job, projectPath, work, githubRepo, displayRoot str
 		MaxFileBytes: s.cfg.MaxFileBytes,
 		Log:          logf,
 	})
+	if err != nil {
+		logger.Error("job failed", "duration", elapsed(), "timeout", timeout, "error", err)
+	} else {
+		logger.Info("job completed", "duration", elapsed(), "output", job.OutputDir)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
 		job.Status = "failed"
-		job.Error = err.Error()
-		job.Logs = append(job.Logs, "Failed: "+err.Error())
+		job.Error = logging.Redact(err.Error())
+		job.Logs = append(job.Logs, "Failed: "+job.Error)
 		return
 	}
 	job.Status = "completed"

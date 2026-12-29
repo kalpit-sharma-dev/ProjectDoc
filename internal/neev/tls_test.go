@@ -1,6 +1,7 @@
 package neev
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,6 +14,7 @@ import (
 	"encoding/pem"
 	"io"
 	"log"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -24,6 +26,7 @@ import (
 	"time"
 
 	"projectdoc/internal/config"
+	"projectdoc/internal/logging"
 )
 
 func selfSignedServer(t *testing.T, notAfter time.Time) (*httptest.Server, *x509.Certificate) {
@@ -180,5 +183,29 @@ func TestQuotaHeadersPauseRequests(t *testing.T) {
 	l.reserve("k", 1)
 	if d := l.reserve("k", 1); d <= 0 {
 		t.Fatal("expected wait from configured limit")
+	}
+}
+
+func TestRequestLogsOmitKeyAndPrompt(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(logging.New(&buf, slog.LevelDebug))
+	defer slog.SetDefault(prev)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"bad key test-key-123456"}`))
+	}))
+	defer srv.Close()
+	c := New(config.Config{EmbeddingBaseURL: srv.URL, EmbeddingAPIKey: "test-key-123456", EmbeddingModel: "m1"})
+	_, err := c.Embed(context.Background(), []string{"private source text"})
+	if err == nil || strings.Contains(err.Error(), "test-key-123456") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "status=401") || !strings.Contains(out, "model=m1") {
+		t.Fatalf("missing request details: %s", out)
+	}
+	if strings.Contains(out, "test-key-123456") || strings.Contains(out, "private source text") {
+		t.Fatalf("log leaked data: %s", out)
 	}
 }
