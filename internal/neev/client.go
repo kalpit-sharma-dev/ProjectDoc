@@ -48,7 +48,7 @@ func New(cfg config.Config) *Client {
 	c := &Client{
 		cfg:   cfg,
 		http:  newHTTPClient(cfg),
-		limit: &limiter{rpm: cfg.RequestsPerMinute, window: 61 * time.Second},
+		limit: &limiter{rpm: cfg.RequestsPerMinute, window: minRateLimitWait},
 		budget: Budget{
 			PromptTokens:     cfg.MaxPromptTokens,
 			CompletionTokens: cfg.MaxCompletionToks,
@@ -327,7 +327,7 @@ func (c *Client) post(ctx context.Context, base, path, apiKey string, payload an
 		}
 		logResponse(ctx, logger, status, took, len(buf), raw, header)
 		if status == http.StatusTooManyRequests && waits < maxRateLimitWaits {
-			c.limit.pause(apiKey, retryAfter(header, waits, c.limit.window))
+			c.limit.pause(apiKey, retryAfter(header, c.limit.window))
 			continue
 		}
 		if status >= 200 && status < 300 {

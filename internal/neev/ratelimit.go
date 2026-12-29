@@ -12,7 +12,10 @@ import (
 	"projectdoc/internal/logging"
 )
 
-const maxRateLimitWaits = 4
+const (
+	maxRateLimitWaits = 4
+	minRateLimitWait  = time.Minute
+)
 
 type logKey struct{}
 
@@ -33,6 +36,7 @@ type quota struct {
 	used            int
 	resumeAt        time.Time
 	remainingTokens int // -1 when unknown
+	exhausted       bool
 }
 
 type limiter struct {
@@ -52,7 +56,7 @@ func (l *limiter) quota(key string, now time.Time) *quota {
 		l.quotas[key] = q
 	}
 	if q.windowStart.IsZero() || now.Sub(q.windowStart) >= l.window {
-		q.windowStart, q.used, q.remainingTokens = now, 0, -1
+		q.windowStart, q.used, q.remainingTokens, q.exhausted = now, 0, -1, false
 	}
 	return q
 }
@@ -68,23 +72,26 @@ func (l *limiter) reserve(key string, cost int) time.Duration {
 	}
 	overRequests := l.rpm > 0 && q.used >= l.rpm
 	overTokens := q.used > 0 && q.remainingTokens >= 0 && cost > q.remainingTokens
-	if overRequests || overTokens {
-		q.resumeAt = q.windowStart.Add(l.window)
-		q.windowStart = q.resumeAt
-		q.used, q.remainingTokens = 0, -1
-		return q.resumeAt.Sub(now)
+	if overRequests || overTokens || q.exhausted {
+		q.hold(now, l.window)
+		return l.window
 	}
 	q.used++
 	return 0
 }
 
+// hold blocks requests for d from now and starts a fresh window afterwards.
+func (q *quota) hold(now time.Time, d time.Duration) {
+	q.resumeAt = now.Add(d)
+	q.windowStart = q.resumeAt
+	q.used, q.remainingTokens, q.exhausted = 0, -1, false
+}
+
 func (l *limiter) pause(key string, d time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	q := l.quota(key, time.Now())
-	q.resumeAt = time.Now().Add(d)
-	q.windowStart = q.resumeAt
-	q.used, q.remainingTokens = 0, -1
+	now := time.Now()
+	l.quota(key, now).hold(now, d)
 }
 
 // observe reads the quota headers LiteLLM-style gateways return.
@@ -107,9 +114,7 @@ func (l *limiter) observe(key string, h http.Header) {
 		okReq = false
 	}
 	if okReq && requests <= 0 {
-		q.resumeAt = q.windowStart.Add(l.window)
-		q.windowStart = q.resumeAt
-		q.used, q.remainingTokens = 0, -1
+		q.exhausted = true
 	}
 }
 
@@ -124,29 +129,27 @@ func headerInt(h http.Header, names ...string) (int, bool) {
 	return 0, false
 }
 
-func retryAfter(h http.Header, attempt int, window time.Duration) time.Duration {
+// retryAfter honours Retry-After up to two minutes, but never waits less
+// than minimum.
+func retryAfter(h http.Header, minimum time.Duration) time.Duration {
+	var d time.Duration
 	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
-		var d time.Duration
 		if secs, err := strconv.ParseFloat(v, 64); err == nil {
+			if secs > 120 {
+				secs = 120
+			}
 			d = time.Duration(secs * float64(time.Second))
 		} else if at, err := http.ParseTime(v); err == nil {
 			d = time.Until(at)
 		}
-		if d > 0 {
-			if d > 2*time.Minute {
-				d = 2 * time.Minute
-			}
-			return d
-		}
 	}
-	switch attempt {
-	case 0:
-		return window / 4
-	case 1:
-		return window / 2
-	default:
-		return window
+	if d > 2*time.Minute {
+		d = 2 * time.Minute
 	}
+	if d < minimum {
+		return minimum
+	}
+	return d
 }
 
 func wait(ctx context.Context, d time.Duration) error {

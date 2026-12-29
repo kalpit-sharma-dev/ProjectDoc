@@ -142,6 +142,7 @@ func TestRateLimitWaitsWithoutShrinking(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(config.Config{ChatBaseURL: srv.URL, MaxPromptTokens: 4000, MaxCompletionToks: 500, MinPromptTokens: 200})
+	c.limit.window = 10 * time.Millisecond
 	var logs []string
 	ctx := WithLogger(context.Background(), func(m string) { logs = append(logs, m) })
 	res, err := c.Chat(ctx, "sys", strings.Repeat("ledger ", 2000))
@@ -168,20 +169,20 @@ func TestQuotaHeadersPauseRequests(t *testing.T) {
 	if d := l.reserve("k", 50); d != 0 {
 		t.Fatal("request within quota delayed")
 	}
-	if d := l.reserve("k", 500); d <= 0 {
+	if d := l.reserve("k", 500); d != time.Minute {
 		t.Fatal("expected wait for token quota")
 	}
 
 	h.Set("x-ratelimit-api_key-remaining-requests", "0")
 	l.reserve("other", 1)
 	l.observe("other", h)
-	if d := l.reserve("other", 1); d <= 0 {
+	if d := l.reserve("other", 1); d != time.Minute {
 		t.Fatal("expected wait for request quota")
 	}
 
 	l = &limiter{window: time.Minute, rpm: 1}
 	l.reserve("k", 1)
-	if d := l.reserve("k", 1); d <= 0 {
+	if d := l.reserve("k", 1); d != time.Minute {
 		t.Fatal("expected wait from configured limit")
 	}
 }
@@ -237,5 +238,23 @@ func TestSavedCertificateApproval(t *testing.T) {
 	os.WriteFile(cfg.TrustFile, []byte(`{"`+info.Host+`":"`+strings.Repeat("ab", 32)+`"}`), 0o600)
 	if got, err := New(cfg).CheckCerts(context.Background()); err != nil || len(got) != 1 {
 		t.Fatalf("changed certificate should need approval: %v %v", got, err)
+	}
+}
+
+func TestRateLimitWaitIsAtLeastOneMinute(t *testing.T) {
+	c := New(config.Config{})
+	for header, want := range map[string]time.Duration{"": time.Minute, "5": time.Minute, "90": 90 * time.Second, "600": 2 * time.Minute} {
+		h := http.Header{}
+		h.Set("Retry-After", header)
+		if got := retryAfter(h, c.limit.window); got != want {
+			t.Errorf("Retry-After %q: got %s, want %s", header, got, want)
+		}
+	}
+	l := c.limit
+	l.reserve("k", 1)
+	l.quotas["k"].windowStart = time.Now().Add(-8 * time.Second)
+	l.quotas["k"].exhausted = true
+	if d := l.reserve("k", 1); d != time.Minute {
+		t.Errorf("got %s, want a full minute", d)
 	}
 }

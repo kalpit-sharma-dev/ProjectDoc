@@ -145,7 +145,7 @@ Authentication and certificate failures are not retried.
 
 ## Rate-limit handling
 
-On HTTP 429, ProjectDoc waits for the period in `Retry-After`, or backs off for up to about a minute, and resends the same request. The wait appears in the run log. The token budget is reduced only if a token-quota 429 persists after several waits.
+Whenever a Neev rate limit is hit, ProjectDoc waits at least one full minute. On HTTP 429 it waits longer if `Retry-After` asks for it, up to two minutes, and then resends the same request. The wait appears in the run log. The token budget is reduced only if a token-quota 429 persists after several waits.
 
 When the gateway reports remaining requests or tokens in `x-ratelimit-*` headers, ProjectDoc pauses before exceeding them. Embeddings are sent in batches, and all retrieval queries share one request.
 
