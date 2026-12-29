@@ -105,3 +105,7 @@ pre {
 .trust dt { font-weight: 650; }
 .trust dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
 .status { overflow-wrap: anywhere; }
+main > * { min-width: 0; }
+.log { overflow-wrap: anywhere; }
+.trust dl { grid-template-columns: max-content minmax(0, 1fr); }
+@media (max-width: 600px) { .trust dl { grid-template-columns: minmax(0, 1fr); } }
