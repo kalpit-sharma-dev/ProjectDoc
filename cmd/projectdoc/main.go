@@ -216,8 +216,8 @@ func clientFor(cfg config.Config) (*neev.Client, func()) {
 			trust = "ca-file"
 		}
 		slog.Info("neev configuration",
-			"chat_url", logging.SafeURL(cfg.ChatBaseURL), "chat_model", cfg.ChatModel, "chat_key_set", cfg.ChatAPIKey != "",
-			"embedding_url", logging.SafeURL(cfg.EmbeddingBaseURL), "embedding_model", cfg.EmbeddingModel, "embedding_key_set", cfg.EmbeddingAPIKey != "",
+			"chat_url", logging.SafeURL(neev.ChatEndpoint(cfg)), "chat_model", cfg.ChatModel, "chat_key_set", cfg.ChatAPIKey != "",
+			"embedding_url", logging.SafeURL(neev.EmbeddingEndpoint(cfg)), "embedding_model", cfg.EmbeddingModel, "embedding_key_set", cfg.EmbeddingAPIKey != "",
 			"tls_trust", trust, "http_timeout", cfg.HTTPTimeout, "requests_per_minute", cfg.RequestsPerMinute,
 			"max_prompt_tokens", cfg.MaxPromptTokens, "max_completion_tokens", cfg.MaxCompletionToks, "min_prompt_tokens", cfg.MinPromptTokens)
 		return neev.New(cfg), func() {}
@@ -231,6 +231,7 @@ func clientFor(cfg config.Config) (*neev.Client, func()) {
 	go func() { _ = srv.Serve(ln) }()
 	cfg.ChatBaseURL = "http://" + ln.Addr().String() + "/v1"
 	cfg.EmbeddingBaseURL = cfg.ChatBaseURL
+	cfg.ChatURLExact, cfg.EmbeddingURLExact = false, false
 	cfg.ChatAPIKey = "mock"
 	cfg.EmbeddingAPIKey = "mock"
 	return neev.New(cfg), func() { _ = srv.Close() }

@@ -89,7 +89,7 @@ func (c *Client) Chat(ctx context.Context, system, user string) (ChatResult, err
 				{Role: "user", Content: fittedUser},
 			},
 		}
-		raw, status, err := c.post(ctx, c.cfg.ChatBaseURL, "/chat/completions", c.cfg.ChatAPIKey, body)
+		raw, status, err := c.post(ctx, ChatEndpoint(c.cfg), c.cfg.ChatAPIKey, body)
 		if err == nil && status >= 200 && status < 300 {
 			var parsed chatResponse
 			if uerr := json.Unmarshal(raw, &parsed); uerr != nil {
@@ -169,7 +169,7 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 		for i, s := range batch {
 			trimmed[i] = trimChars(s, charLimit)
 		}
-		raw, status, err := c.post(ctx, c.cfg.EmbeddingBaseURL, "/embeddings", c.cfg.EmbeddingAPIKey, embedRequest{
+		raw, status, err := c.post(ctx, EmbeddingEndpoint(c.cfg), c.cfg.EmbeddingAPIKey, embedRequest{
 			Model: c.cfg.EmbeddingModel,
 			Input: trimmed,
 		})
@@ -284,15 +284,34 @@ type embedResponse struct {
 	Usage usage `json:"usage"`
 }
 
+// ChatEndpoint returns the URL chat requests are sent to.
+func ChatEndpoint(cfg config.Config) string {
+	return endpoint(cfg.ChatBaseURL, "/chat/completions", cfg.ChatURLExact)
+}
+
+// EmbeddingEndpoint returns the URL embedding requests are sent to.
+func EmbeddingEndpoint(cfg config.Config) string {
+	return endpoint(cfg.EmbeddingBaseURL, "/embeddings", cfg.EmbeddingURLExact)
+}
+
+// endpoint appends path to base exactly as configured. No version segment
+// such as /v1 is inserted, and a base that already ends in path is kept.
+func endpoint(base, path string, exact bool) string {
+	if base == "" || exact {
+		return base
+	}
+	base = strings.TrimRight(base, "/")
+	if strings.HasSuffix(base, path) {
+		return base
+	}
+	return base + path
+}
+
 // post sends one request, waiting out HTTP 429 rate limits and resending
 // the same body.
-func (c *Client) post(ctx context.Context, base, path, apiKey string, payload any) ([]byte, int, error) {
-	if base == "" {
+func (c *Client) post(ctx context.Context, url, apiKey string, payload any) ([]byte, int, error) {
+	if url == "" {
 		return nil, 0, fmt.Errorf("neev base URL is empty")
-	}
-	url := base + path
-	if !strings.HasSuffix(base, "/v1") && !strings.Contains(base, "/v1/") {
-		url = strings.TrimRight(base, "/") + "/v1" + path
 	}
 	buf, err := json.Marshal(payload)
 	if err != nil {

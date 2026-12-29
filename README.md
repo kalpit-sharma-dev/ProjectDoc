@@ -48,10 +48,12 @@ Copy `.env.example` to `.env` and fill it in, or export the variables in your sh
 
 | Variable | Purpose |
 | --- | --- |
-| `NEEV_CHAT_BASE_URL` | Chat API base, for example `https://neev.example/v1` |
+| `NEEV_CHAT_BASE_URL` | Chat API base, for example `https://neev.example/api` |
+| `NEEV_CHAT_URL` | Optional full chat endpoint URL, used exactly as written |
 | `NEEV_CHAT_API_KEY` | Chat API credential |
 | `NEEV_CHAT_MODEL` | Chat model id |
 | `NEEV_EMBEDDING_BASE_URL` | Embedding API base |
+| `NEEV_EMBEDDING_URL` | Optional full embedding endpoint URL, used exactly as written |
 | `NEEV_EMBEDDING_API_KEY` | Embedding API credential |
 | `NEEV_EMBEDDING_MODEL` | Embedding model id |
 | `NEEV_ORG_ID` / `NEEV_PROJECT_ID` | Optional gateway headers |
@@ -64,9 +66,11 @@ Copy `.env.example` to `.env` and fill it in, or export the variables in your sh
 | `NEEV_MIN_PROMPT_TOKENS` | Smallest prompt budget allowed during retries |
 | `GITHUB_TOKEN` | Optional token used only by the command-line analyser for a private GitHub repository |
 
-The client speaks the OpenAI-compatible shapes `POST /v1/chat/completions` and `POST /v1/embeddings`. If the bank gateway uses a different path prefix, set the base URL to the prefix that already includes `/v1`, or to the host root and ProjectDoc will append `/v1`.
+The client sends OpenAI-compatible requests to `<base URL>/chat/completions` and `<base URL>/embeddings`. ProjectDoc uses the base URL as written and never inserts `/v1`, so include `/v1` only when your API needs it. A base URL that already ends in `/chat/completions` or `/embeddings` is used unchanged.
 
-When `NEEV_CHAT_BASE_URL` is unset, ProjectDoc starts an in-process mock of both APIs so you can still generate a documentation package from the static inventory. Mock drafts are labelled in the generated files. Connect the bank APIs to replace those drafts with live model analysis.
+If an endpoint has a different path, put its full address in `NEEV_CHAT_URL` or `NEEV_EMBEDDING_URL`. These override the base URLs. The startup log shows the exact URLs in use.
+
+When neither `NEEV_CHAT_BASE_URL` nor `NEEV_CHAT_URL` is set, ProjectDoc starts an in-process mock of both APIs so you can still generate a documentation package from the static inventory. Mock drafts are labelled in the generated files. Connect the bank APIs to replace those drafts with live model analysis.
 
 ### Internal or self-signed certificates
 

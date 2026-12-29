@@ -12,9 +12,11 @@ import (
 // Secret values are read from the environment and never logged.
 type Config struct {
 	ChatBaseURL       string
+	ChatURLExact      bool
 	ChatAPIKey        string
 	ChatModel         string
 	EmbeddingBaseURL  string
+	EmbeddingURLExact bool
 	EmbeddingAPIKey   string
 	EmbeddingModel    string
 	OrgID             string
@@ -42,10 +44,10 @@ type Config struct {
 
 func Load() Config {
 	cfg := Config{
-		ChatBaseURL:       strings.TrimRight(os.Getenv("NEEV_CHAT_BASE_URL"), "/"),
+		ChatBaseURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("NEEV_CHAT_BASE_URL")), "/"),
 		ChatAPIKey:        os.Getenv("NEEV_CHAT_API_KEY"),
 		ChatModel:         envOr("NEEV_CHAT_MODEL", "neev-chat"),
-		EmbeddingBaseURL:  strings.TrimRight(os.Getenv("NEEV_EMBEDDING_BASE_URL"), "/"),
+		EmbeddingBaseURL:  strings.TrimRight(strings.TrimSpace(os.Getenv("NEEV_EMBEDDING_BASE_URL")), "/"),
 		EmbeddingAPIKey:   os.Getenv("NEEV_EMBEDDING_API_KEY"),
 		EmbeddingModel:    envOr("NEEV_EMBEDDING_MODEL", "neev-embedding"),
 		OrgID:             os.Getenv("NEEV_ORG_ID"),
@@ -71,7 +73,13 @@ func Load() Config {
 		cfg.EmbeddingAPIKey = cfg.ChatAPIKey
 	}
 	if cfg.EmbeddingBaseURL == "" {
-		cfg.EmbeddingBaseURL = cfg.ChatBaseURL
+		cfg.EmbeddingBaseURL = strings.TrimSuffix(cfg.ChatBaseURL, "/chat/completions")
+	}
+	if u := strings.TrimSpace(os.Getenv("NEEV_CHAT_URL")); u != "" {
+		cfg.ChatBaseURL, cfg.ChatURLExact = u, true
+	}
+	if u := strings.TrimSpace(os.Getenv("NEEV_EMBEDDING_URL")); u != "" {
+		cfg.EmbeddingBaseURL, cfg.EmbeddingURLExact = u, true
 	}
 	cfg.TrustFile = envOr("NEEV_TLS_TRUST_FILE", defaultTrustFile())
 	cfg.Mock = envBool("PROJECTDOC_MOCK", false) || cfg.ChatBaseURL == ""
