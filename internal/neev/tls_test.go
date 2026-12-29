@@ -209,3 +209,33 @@ func TestRequestLogsOmitKeyAndPrompt(t *testing.T) {
 		t.Fatalf("log leaked data: %s", out)
 	}
 }
+
+func TestSavedCertificateApproval(t *testing.T) {
+	srv, _ := selfSignedServer(t, time.Now().AddDate(3, 0, 0))
+	cfg := config.Config{EmbeddingBaseURL: srv.URL, HTTPTimeout: 5 * time.Second, TrustFile: filepath.Join(t.TempDir(), "sub", "trust.json")}
+	c := New(cfg)
+	_, err := c.Embed(context.Background(), []string{"x"})
+	info := PendingCert(err)
+	if info == nil {
+		t.Fatalf("expected pending certificate, got %v", err)
+	}
+	if c.ApproveCert(info.Host, "00") == nil {
+		t.Fatal("approved an unseen fingerprint")
+	}
+	if err := c.ApproveCert(info.Host, info.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Embed(context.Background(), []string{"x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := embedOnce(cfg); err != nil {
+		t.Fatalf("approval not persisted: %v", err)
+	}
+	if got, err := New(cfg).CheckCerts(context.Background()); err != nil || len(got) != 0 {
+		t.Fatalf("check: %v %v", got, err)
+	}
+	os.WriteFile(cfg.TrustFile, []byte(`{"`+info.Host+`":"`+strings.Repeat("ab", 32)+`"}`), 0o600)
+	if got, err := New(cfg).CheckCerts(context.Background()); err != nil || len(got) != 1 {
+		t.Fatalf("changed certificate should need approval: %v %v", got, err)
+	}
+}

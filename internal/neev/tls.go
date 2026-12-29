@@ -21,7 +21,10 @@ import (
 )
 
 // certError marks a certificate failure. Retrying cannot fix it.
-type certError struct{ msg string }
+type certError struct {
+	msg     string
+	pending *CertInfo
+}
 
 func (e *certError) Error() string { return e.msg }
 
@@ -155,26 +158,26 @@ func (t *trust) pinned(leaf *x509.Certificate) bool {
 // pinned, or one issued by a CA in NEEV_TLS_CA_FILE for this host.
 func (t *trust) verify(host string, chain []*x509.Certificate) error {
 	if len(chain) == 0 {
-		return &certError{"server presented no certificate"}
+		return &certError{msg: "server presented no certificate"}
 	}
 	leaf := chain[0]
 	if t.pinned(leaf) {
 		now := time.Now()
 		if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-			return &certError{fmt.Sprintf("the trusted certificate for %s is outside its validity period (%s to %s)",
+			return &certError{msg: fmt.Sprintf("the trusted certificate for %s is outside its validity period (%s to %s)",
 				host, leaf.NotBefore.Format("2006-01-02"), leaf.NotAfter.Format("2006-01-02"))}
 		}
 		return nil
 	}
 	if len(t.certs) == 0 {
-		return &certError{fmt.Sprintf("certificate for %s does not match NEEV_TLS_FINGERPRINT; server presented %s", host, describeCert(leaf))}
+		return &certError{msg: fmt.Sprintf("certificate for %s does not match NEEV_TLS_FINGERPRINT; server presented %s", host, describeCert(leaf))}
 	}
 	inter := x509.NewCertPool()
 	for _, c := range chain[1:] {
 		inter.AddCert(c)
 	}
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: t.pool, Intermediates: inter, DNSName: host}); err != nil {
-		return &certError{fmt.Sprintf("certificate for %s is not trusted by NEEV_TLS_CA_FILE: %v", host, err)}
+		return &certError{msg: fmt.Sprintf("certificate for %s is not trusted by NEEV_TLS_CA_FILE: %v", host, err)}
 	}
 	return nil
 }
@@ -185,7 +188,7 @@ type hostTransport map[string]http.RoundTripper
 func (h hostTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	rt, ok := h[strings.ToLower(r.URL.Host)]
 	if !ok {
-		return nil, &certError{"refusing to send a Neev request to unconfigured host " + r.URL.Host}
+		return nil, &certError{msg: "refusing to send a Neev request to unconfigured host " + r.URL.Host}
 	}
 	return rt.RoundTrip(r)
 }
@@ -193,7 +196,22 @@ func (h hostTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 type failTransport struct{ err error }
 
 func (f failTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, &certError{f.err.Error()}
+	return nil, &certError{msg: f.err.Error()}
+}
+
+func pinnedTransport(t *trust, host string) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		// The platform verifier rejects some internal certificates, such as
+		// long-lived ones on macOS. VerifyConnection replaces it and runs on
+		// every handshake, including resumed sessions.
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return t.verify(host, cs.PeerCertificates)
+		},
+	}
+	return tr
 }
 
 func newHTTPClient(cfg config.Config) *http.Client {
@@ -212,19 +230,7 @@ func newHTTPClient(cfg config.Config) *http.Client {
 		if err != nil || u.Host == "" {
 			continue
 		}
-		host := u.Hostname()
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			// The platform verifier rejects some internal certificates, such as
-			// long-lived ones on macOS. VerifyConnection replaces it and runs on
-			// every handshake, including resumed sessions.
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				return t.verify(host, cs.PeerCertificates)
-			},
-		}
-		hosts[strings.ToLower(u.Host)] = tr
+		hosts[strings.ToLower(u.Host)] = pinnedTransport(t, u.Hostname())
 	}
 	client.Transport = hosts
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -245,5 +251,5 @@ func explainCertError(err error) error {
 		msg += fmt.Sprintf(". If this is your internal Neev server, confirm its SHA-1 fingerprint %s matches the one you expect, then set NEEV_TLS_FINGERPRINT=%s and restart ProjectDoc",
 			formatFingerprint(s1[:]), formatFingerprint(s256[:]))
 	}
-	return &certError{msg}
+	return &certError{msg: msg}
 }

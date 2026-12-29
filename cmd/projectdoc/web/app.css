@@ -97,3 +97,11 @@ pre {
   h1 { font-size: 32px; }
   .mode { margin-top: 12px; display: inline-block; }
 }
+.trust { border: 1px solid var(--accent-2); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; background: #fff4e0; }
+.trust.hidden { display: none; }
+.trust h3 { margin: 0; }
+.trust p { color: var(--muted); line-height: 1.45; }
+.trust dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; font-size: 13px; }
+.trust dt { font-weight: 650; }
+.trust dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.status { overflow-wrap: anywhere; }

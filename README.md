@@ -44,7 +44,7 @@ Each generated file keeps the verified inventory facts and then adds a model ana
 
 ## Configure Neev
 
-Copy `.env.example` and export the variables in your shell. Names only are listed here.
+Copy `.env.example` to `.env` and fill it in, or export the variables in your shell. ProjectDoc reads `.env` when started from this folder, and variables set in the shell take precedence.
 
 | Variable | Purpose |
 | --- | --- |
@@ -70,9 +70,17 @@ When `NEEV_CHAT_BASE_URL` is unset, ProjectDoc starts an in-process mock of both
 
 ### Internal or self-signed certificates
 
-ProjectDoc verifies TLS certificates normally by default. If an internal gateway fails with `x509: certificate is not standards compliant` or `certificate signed by unknown authority`, the error in the run log shows the certificate's fingerprints.
+ProjectDoc verifies TLS certificates normally by default. If an internal gateway fails with `x509: certificate is not standards compliant` or `certificate signed by unknown authority`, you can approve that one certificate.
 
-Compare the SHA-1 fingerprint with the one your gateway team or Postman console reports. If they match, trust that exact certificate and restart ProjectDoc:
+Compare its SHA-1 fingerprint with the one your gateway team or Postman console reports. Then either click **Trust certificate and retry** in the web app, which is offered only when ProjectDoc listens on `127.0.0.1` or `localhost`, or run:
+
+```bash
+go run ./cmd/projectdoc trust-cert
+```
+
+The approval is saved in your user config folder (`~/Library/Application Support/projectdoc/trusted-certs.json` on macOS) and applies to later runs. Delete that file to revoke it, or set `NEEV_TLS_TRUST_FILE` to keep it elsewhere.
+
+You can also set the fingerprint yourself and restart ProjectDoc:
 
 ```bash
 export NEEV_TLS_FINGERPRINT='AB:CD:...'

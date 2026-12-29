@@ -54,6 +54,8 @@ type Job struct {
 	Docs      []string  `json:"docs"`
 	OutputDir string    `json:"-"`
 	CreatedAt time.Time `json:"createdAt"`
+
+	UntrustedCert *neev.CertInfo `json:"untrustedCert,omitempty"`
 }
 
 func New(cfg config.Config, client *neev.Client, web http.Handler, sample string) *Server {
@@ -65,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", s.web)
 	mux.HandleFunc("/api/health", s.health)
 	mux.HandleFunc("/api/jobs", s.jobsHandler)
+	mux.HandleFunc("/api/trust-cert", s.trustHandler)
 	mux.HandleFunc("/api/jobs/", s.jobHandler)
 	return logRequests(mux)
 }
@@ -339,6 +342,7 @@ func (s *Server) runJob(job *Job, projectPath, work, githubRepo, displayRoot str
 		job.Status = "failed"
 		job.Error = logging.Redact(err.Error())
 		job.Logs = append(job.Logs, "Failed: "+job.Error)
+		job.UntrustedCert = s.pendingCert(err)
 		return
 	}
 	job.Status = "completed"

@@ -21,6 +21,7 @@ type Client struct {
 	http   *http.Client
 	budget Budget
 	limit  *limiter
+	store  *trustStore
 }
 
 type Budget struct {
@@ -44,7 +45,7 @@ type ChatResult struct {
 
 func New(cfg config.Config) *Client {
 	logging.AddSecrets(cfg.ChatAPIKey, cfg.EmbeddingAPIKey)
-	return &Client{
+	c := &Client{
 		cfg:   cfg,
 		http:  newHTTPClient(cfg),
 		limit: &limiter{rpm: cfg.RequestsPerMinute, window: 61 * time.Second},
@@ -54,6 +55,17 @@ func New(cfg config.Config) *Client {
 			MinPromptTokens:  cfg.MinPromptTokens,
 		},
 	}
+	if cfg.TrustFile != "" && cfg.TLSFingerprint == "" && cfg.TLSCAFile == "" {
+		store, err := newTrustStore(cfg)
+		if err != nil {
+			c.http.Transport = failTransport{err}
+			return c
+		}
+		c.store = store
+		c.http.Transport = store
+		c.http.CheckRedirect = store.checkRedirect
+	}
+	return c
 }
 
 func (c *Client) Budget() Budget { return c.budget }

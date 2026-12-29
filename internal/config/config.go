@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ type Config struct {
 
 	TLSFingerprint    string
 	TLSCAFile         string
+	TrustFile         string
 	RequestsPerMinute int
 	JobTimeout        time.Duration
 	LogLevel          string
@@ -71,6 +73,7 @@ func Load() Config {
 	if cfg.EmbeddingBaseURL == "" {
 		cfg.EmbeddingBaseURL = cfg.ChatBaseURL
 	}
+	cfg.TrustFile = envOr("NEEV_TLS_TRUST_FILE", defaultTrustFile())
 	cfg.Mock = envBool("PROJECTDOC_MOCK", false) || cfg.ChatBaseURL == ""
 	// Live gateways often rate-limit, so a real run gets a longer deadline.
 	jobMinutes := 180
@@ -109,4 +112,14 @@ func envBool(key string, fallback bool) bool {
 		return fallback
 	}
 	return v == "1" || v == "true" || v == "yes"
+}
+
+// defaultTrustFile keeps approved certificates in the user's config folder,
+// outside any repository being analysed.
+func defaultTrustFile() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "projectdoc", "trusted-certs.json")
 }

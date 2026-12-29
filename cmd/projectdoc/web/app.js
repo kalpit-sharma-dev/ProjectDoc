@@ -6,6 +6,54 @@ const bodyEl = document.getElementById("doc-body");
 const titleEl = document.getElementById("doc-title");
 const downloadEl = document.getElementById("download");
 const modeEl = document.getElementById("mode");
+const trustEl = document.getElementById("trust");
+const trustDetails = document.getElementById("trust-details");
+const trustApprove = document.getElementById("trust-approve");
+let pendingCert = null;
+
+function showTrust(cert) {
+  pendingCert = cert;
+  const rows = [
+    ["Host", cert.host],
+    ["Issued for", (cert.names || []).join(", ") || "Not listed"],
+    ["Valid until", cert.notAfter],
+    ["SHA-1", cert.sha1],
+    ["SHA-256", cert.sha256],
+  ];
+  trustDetails.replaceChildren();
+  for (const [label, value] of rows) {
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = label;
+    dd.textContent = value;
+    trustDetails.append(dt, dd);
+  }
+  trustApprove.disabled = false;
+  trustEl.classList.remove("hidden");
+}
+
+trustApprove.addEventListener("click", async () => {
+  if (!pendingCert) return;
+  trustApprove.disabled = true;
+  try {
+    const res = await fetch("/api/trust-cert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host: pendingCert.host, sha256: pendingCert.sha256 }),
+    });
+    if (!res.ok) {
+      statusEl.textContent = await res.text();
+      trustApprove.disabled = false;
+      return;
+    }
+  } catch {
+    statusEl.textContent = "Could not reach ProjectDoc. Check that it is still running.";
+    trustApprove.disabled = false;
+    return;
+  }
+  trustEl.classList.add("hidden");
+  form.requestSubmit();
+});
 
 async function loadMode() {
   try {
@@ -41,6 +89,7 @@ form.addEventListener("submit", async (event) => {
     payload.set("repo", repo);
   }
   statusEl.textContent = "Starting analysis…";
+  trustEl.classList.add("hidden");
   listEl.innerHTML = "";
   const res = await fetch("/api/jobs", { method: "POST", body: payload });
   if (!res.ok) {
@@ -61,6 +110,11 @@ async function poll(id) {
     return;
   }
   if (job.status === "failed") {
+    if (job.untrustedCert) {
+      statusEl.textContent = "Stopped: " + job.untrustedCert.reason;
+      showTrust(job.untrustedCert);
+      return;
+    }
     statusEl.textContent = "Failed: " + job.error;
     return;
   }

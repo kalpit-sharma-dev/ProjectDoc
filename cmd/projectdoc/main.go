@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"embed"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"projectdoc/internal/clone"
@@ -29,7 +31,7 @@ var webFS embed.FS
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "usage: projectdoc <serve|analyze|mock-neev>\n")
+		fmt.Fprintf(os.Stderr, "usage: projectdoc <serve|analyze|trust-cert|mock-neev>\n")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -37,6 +39,8 @@ func main() {
 		serve(os.Args[2:])
 	case "analyze":
 		analyze(os.Args[2:])
+	case "trust-cert":
+		trustCert(os.Args[2:])
 	case "mock-neev":
 		mock(os.Args[2:])
 	default:
@@ -49,8 +53,8 @@ func serve(args []string) {
 	fsFlags := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fsFlags.String("addr", "", "listen address")
 	_ = fsFlags.Parse(args)
-	cfg := config.Load()
-	defer setupLogging(cfg)()
+	cfg, closeLog := loadConfig()
+	defer closeLog()
 	if *addr != "" {
 		cfg.ListenAddr = *addr
 	}
@@ -85,8 +89,8 @@ func analyze(args []string) {
 	github := fsFlags.String("github", "", "GitHub repository URL or owner/name")
 	out := fsFlags.String("out", "out/docs", "documentation output directory")
 	_ = fsFlags.Parse(args)
-	cfg := config.Load()
-	defer setupLogging(cfg)()
+	cfg, closeLog := loadConfig()
+	defer closeLog()
 	client, stop := clientFor(cfg)
 	defer stop()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -124,6 +128,59 @@ func analyze(args []string) {
 		os.Exit(1)
 	}
 	slog.Info("wrote documentation", "output", res.OutputDir, "rounds", res.Rounds)
+}
+
+func loadConfig() (config.Config, func()) {
+	applied, err := config.LoadDotEnv(".")
+	if err != nil {
+		log.Fatal("cannot read .env: ", err)
+	}
+	cfg := config.Load()
+	closeLog := setupLogging(cfg)
+	if len(applied) > 0 {
+		slog.Info("loaded settings from .env", "names", strings.Join(applied, ","))
+	}
+	return cfg, closeLog
+}
+
+// trustCert shows each untrusted Neev certificate and saves the ones the
+// user approves.
+func trustCert(args []string) {
+	fsFlags := flag.NewFlagSet("trust-cert", flag.ExitOnError)
+	yes := fsFlags.Bool("yes", false, "approve without asking")
+	_ = fsFlags.Parse(args)
+	cfg, closeLog := loadConfig()
+	defer closeLog()
+	if cfg.Mock {
+		log.Fatal("set NEEV_CHAT_BASE_URL first")
+	}
+	client, stop := clientFor(cfg)
+	defer stop()
+	pending, err := client.CheckCerts(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(pending) == 0 {
+		fmt.Println("The Neev certificates are already trusted.")
+		return
+	}
+	in := bufio.NewReader(os.Stdin)
+	for _, info := range pending {
+		fmt.Printf("\nHost:        %s\nNames:       %s\nValid until: %s\nProblem:     %s\nSHA-1:       %s\nSHA-256:     %s\n\n",
+			info.Host, strings.Join(info.Names, ", "), info.NotAfter, info.Reason, info.SHA1, info.SHA256)
+		if !*yes {
+			fmt.Print("Trust this certificate? [y/N] ")
+			answer, _ := in.ReadString('\n')
+			if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+				fmt.Println("Not trusted.")
+				continue
+			}
+		}
+		if err := client.ApproveCert(info.Host, info.SHA256); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Saved. Restart ProjectDoc if it is running.")
+	}
 }
 
 func setupLogging(cfg config.Config) func() {
@@ -165,7 +222,7 @@ func clientFor(cfg config.Config) (*neev.Client, func()) {
 			"max_prompt_tokens", cfg.MaxPromptTokens, "max_completion_tokens", cfg.MaxCompletionToks, "min_prompt_tokens", cfg.MinPromptTokens)
 		return neev.New(cfg), func() {}
 	}
-	cfg.TLSFingerprint, cfg.TLSCAFile, cfg.RequestsPerMinute = "", "", 0
+	cfg.TLSFingerprint, cfg.TLSCAFile, cfg.TrustFile, cfg.RequestsPerMinute = "", "", "", 0
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
